@@ -1,0 +1,5 @@
+# vpn = external: the downloader joins the network of a container you already run (settings.ini [network] vpn_container).
+# The app passes the name as VPN_CONTAINER.
+services:
+  downloader:
+    network_mode: "container:${VPN_CONTAINER:?set vpn_container in settings.ini}"

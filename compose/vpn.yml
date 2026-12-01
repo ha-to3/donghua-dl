@@ -1,0 +1,33 @@
+# vpn = gluetun: Gluetun (AirVPN WireGuard, firewall kill switch); the downloader shares its network namespace.
+# Needs WIREGUARD_* in .env (setup_env.py writes them).
+services:
+  gluetun:
+    image: qmcgaw/gluetun:v3
+    container_name: donghua-gluetun
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      - VPN_SERVICE_PROVIDER=airvpn
+      - VPN_TYPE=wireguard
+      - WIREGUARD_PRIVATE_KEY=${WIREGUARD_PRIVATE_KEY:?run setup_env.py first}
+      - WIREGUARD_PRESHARED_KEY=${WIREGUARD_PRESHARED_KEY:?run setup_env.py first}
+      - WIREGUARD_ADDRESSES=${WIREGUARD_ADDRESSES:?run setup_env.py first}
+      - WIREGUARD_MTU=${WIREGUARD_MTU:-1320}
+      - SERVER_COUNTRIES=${SERVER_COUNTRIES:-}
+      - SERVER_REGIONS=${SERVER_REGIONS:-}
+      - SERVER_CITIES=${SERVER_CITIES:-}
+      - SERVER_NAMES=${SERVER_NAMES:-}
+      # Gluetun's built-in firewall drops anything that doesn't exit through the tunnel.
+      - FIREWALL=on
+      - TZ=${TZ:-UTC}
+      - UPDATER_PERIOD=0
+    restart: "no"
+
+  downloader:
+    # Share Gluetun's network stack: no own interface, no route except the tunnel.
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy

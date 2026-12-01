@@ -1,0 +1,163 @@
+{
+ "id": 9001,
+ "season_number": 1,
+ "air_date": "2022-10-08",
+ "episodes": [
+  {
+   "episode_number": 1,
+   "season_number": 1,
+   "name": "Episode 1: Title 1-1",
+   "air_date": "2022-10-08"
+  },
+  {
+   "episode_number": 2,
+   "season_number": 1,
+   "name": "Episode 2: Title 1-2",
+   "air_date": "2022-10-15"
+  },
+  {
+   "episode_number": 3,
+   "season_number": 1,
+   "name": "Episode 3: Title 1-3",
+   "air_date": "2022-10-22"
+  },
+  {
+   "episode_number": 4,
+   "season_number": 1,
+   "name": "Episode 4: Title 1-4",
+   "air_date": "2022-10-29"
+  },
+  {
+   "episode_number": 5,
+   "season_number": 1,
+   "name": "Episode 5: Title 1-5",
+   "air_date": "2022-11-05"
+  },
+  {
+   "episode_number": 6,
+   "season_number": 1,
+   "name": "Episode 6: Title 1-6",
+   "air_date": "2022-11-12"
+  },
+  {
+   "episode_number": 7,
+   "season_number": 1,
+   "name": "Episode 7: Title 1-7",
+   "air_date": "2022-11-19"
+  },
+  {
+   "episode_number": 8,
+   "season_number": 1,
+   "name": "Episode 8: Title 1-8",
+   "air_date": "2022-11-26"
+  },
+  {
+   "episode_number": 9,
+   "season_number": 1,
+   "name": "Episode 9: Title 1-9",
+   "air_date": "2022-12-03"
+  },
+  {
+   "episode_number": 10,
+   "season_number": 1,
+   "name": "Episode 10: Title 1-10",
+   "air_date": "2022-12-10"
+  },
+  {
+   "episode_number": 11,
+   "season_number": 1,
+   "name": "Episode 11: Title 1-11",
+   "air_date": "2022-12-17"
+  },
+  {
+   "episode_number": 12,
+   "season_number": 1,
+   "name": "Episode 12: Title 1-12",
+   "air_date": "2022-12-24"
+  },
+  {
+   "episode_number": 13,
+   "season_number": 1,
+   "name": "Episode 13: Title 1-13",
+   "air_date": "2022-12-31"
+  },
+  {
+   "episode_number": 14,
+   "season_number": 1,
+   "name": "Episode 14: Title 1-14",
+   "air_date": "2023-01-07"
+  },
+  {
+   "episode_number": 15,
+   "season_number": 1,
+   "name": "Episode 15: Title 1-15",
+   "air_date": "2023-01-14"
+  },
+  {
+   "episode_number": 16,
+   "season_number": 1,
+   "name": "Episode 16: Title 1-16",
+   "air_date": "2023-01-21"
+  },
+  {
+   "episode_number": 17,
+   "season_number": 1,
+   "name": "Episode 17: Title 1-17",
+   "air_date": "2023-01-28"
+  },
+  {
+   "episode_number": 18,
+   "season_number": 1,
+   "name": "Episode 18: Title 1-18",
+   "air_date": "2023-02-04"
+  },
+  {
+   "episode_number": 19,
+   "season_number": 1,
+   "name": "Episode 19: Title 1-19",
+   "air_date": "2023-02-11"
+  },
+  {
+   "episode_number": 20,
+   "season_number": 1,
+   "name": "Episode 20: Title 1-20",
+   "air_date": "2023-02-18"
+  },
+  {
+   "episode_number": 21,
+   "season_number": 1,
+   "name": "Episode 21: Title 1-21",
+   "air_date": "2023-02-25"
+  },
+  {
+   "episode_number": 22,
+   "season_number": 1,
+   "name": "Episode 22: Title 1-22",
+   "air_date": "2023-03-04"
+  },
+  {
+   "episode_number": 23,
+   "season_number": 1,
+   "name": "Episode 23: Title 1-23",
+   "air_date": "2023-03-11"
+  },
+  {
+   "episode_number": 24,
+   "season_number": 1,
+   "name": "Episode 24: Title 1-24",
+   "air_date": "2023-03-18"
+  },
+  {
+   "episode_number": 25,
+   "season_number": 1,
+   "name": "Episode 25: Title 1-25",
+   "air_date": "2023-03-25"
+  },
+  {
+   "episode_number": 26,
+   "season_number": 1,
+   "name": "Episode 26: Title 1-26",
+   "air_date": "2023-04-01"
+  }
+ ]
+}

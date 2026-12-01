@@ -1,0 +1,16 @@
+# vpn = none with a FlareSolverr sidecar: its own normal network, published on 127.0.0.1:8191 only.
+# The downloader reaches it by service name; DONGHUA_FLARESOLVERR_URL (a user URL) overrides that.
+services:
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:v3.5.2
+    container_name: donghua-flaresolverr
+    ports:
+      - "127.0.0.1:8191:8191"
+    environment:
+      - LOG_LEVEL=info
+      - TZ=${TZ:-UTC}
+    restart: "no"
+
+  downloader:
+    environment:
+      - FLARESOLVERR_URL=${DONGHUA_FLARESOLVERR_URL:-http://flaresolverr:8191/v1}

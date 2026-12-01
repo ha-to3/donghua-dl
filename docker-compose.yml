@@ -1,0 +1,29 @@
+# donghua-dl: the downloader container (yt-dlp + ffmpeg + deno) on the normal Docker network.
+# The app (run.py / the GUI) adds files from compose/ with -f, depending on [network] vpn and flaresolverr in settings.ini:
+#   compose/vpn.yml                Gluetun (WireGuard, firewall kill switch); the downloader joins its network
+#   compose/external.yml           the downloader joins the network of a container you already run (vpn_container)
+#   compose/vpn-flaresolverr.yml   FlareSolverr inside Gluetun's network (vpn = gluetun)
+#   compose/external-flaresolverr.yml  FlareSolverr inside the external VPN container's network (vpn = external)
+#   compose/flaresolverr.yml       FlareSolverr on its own normal network (vpn = none only)
+# Secrets come from .env (created by setup_env.py, git-ignored).
+name: donghua-dl
+
+services:
+  downloader:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: donghua-downloader:latest
+    container_name: donghua-downloader
+    environment:
+      - REAL_IP   # host public IP; the worker aborts if the container sees the same (vpn = gluetun | external)
+      - MIN_1080_RULE   # width_or_height | strict_height (set by run.py from settings.ini)
+      - DONGHUA_VPN_MODE   # gluetun | external | none (set by the app from settings.ini)
+      - DONGHUA_FLARESOLVERR_MODE   # off | auto | always | url (set by the app from settings.ini)
+      - FLARESOLVERR_URL=${DONGHUA_FLARESOLVERR_URL:-}   # empty = no solver; the compose files for a sidecar set it
+    volumes:
+      - ${STAGING_DIR:?run.py sets this}:/staging
+      - ./cache/work:/work
+      - ./cache/subcheck:/subcheck   # subtitle-check contact images stay in the project, not in staging
+      - ${COOKIES_FILE:-./cache/cookies.txt}:/cookies.txt:ro
+    restart: "no"

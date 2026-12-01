@@ -1,0 +1,47 @@
+{
+ "id": 1001,
+ "name": "Jade Dynasty",
+ "original_name": "诛仙",
+ "status": "Returning Series",
+ "number_of_seasons": 3,
+ "origin_country": [
+  "CN"
+ ],
+ "original_language": "zh",
+ "genres": [
+  {
+   "id": 16,
+   "name": "Animation"
+  },
+  {
+   "id": 10765,
+   "name": "Sci-Fi & Fantasy"
+  }
+ ],
+ "seasons": [
+  {
+   "season_number": 3,
+   "episode_count": 26,
+   "air_date": "2024-04-06",
+   "name": "Season 3"
+  },
+  {
+   "season_number": 0,
+   "episode_count": 4,
+   "air_date": "2022-12-01",
+   "name": "Specials"
+  },
+  {
+   "season_number": 1,
+   "episode_count": 26,
+   "air_date": "2022-10-08",
+   "name": "Season 1"
+  },
+  {
+   "season_number": 2,
+   "episode_count": 20,
+   "air_date": "2023-06-03",
+   "name": "Season 2"
+  }
+ ]
+}

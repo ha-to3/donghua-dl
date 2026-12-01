@@ -1,0 +1,18 @@
+# vpn = gluetun with a FlareSolverr sidecar: same network namespace as Gluetun, so its browser traffic also
+# leaves through the VPN only. The fetcher calls it only when a challenge page is seen.
+services:
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:v3.5.2
+    container_name: donghua-flaresolverr
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+    environment:
+      - LOG_LEVEL=info
+      - TZ=${TZ:-UTC}
+    restart: "no"
+
+  downloader:
+    environment:
+      - FLARESOLVERR_URL=http://127.0.0.1:8191/v1   # sidecar in the same netns

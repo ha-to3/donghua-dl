@@ -1,0 +1,15 @@
+# vpn = external with a FlareSolverr sidecar: same network namespace as your VPN container (vpn_container),
+# so its browser traffic also leaves through that VPN only. No published port; the downloader shares the namespace too.
+services:
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:v3.5.2
+    container_name: donghua-flaresolverr
+    network_mode: "container:${VPN_CONTAINER:?set vpn_container in settings.ini}"
+    environment:
+      - LOG_LEVEL=info
+      - TZ=${TZ:-UTC}
+    restart: "no"
+
+  downloader:
+    environment:
+      - FLARESOLVERR_URL=http://127.0.0.1:8191/v1   # sidecar in the same netns
