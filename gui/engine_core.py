@@ -192,7 +192,7 @@ class EngineCore:
             self.selection = None
         return ok
 
-    def remembered(self, tmdb_id, season: int, title: str = "") -> dict:
+    def remembered(self, tmdb_id, season: int | None = None, title: str = "") -> dict:
         from donghua import discovered
         return discovered.remembered(self.discovered_path, tmdb_id, season, title)
 
@@ -652,7 +652,7 @@ class EngineCore:
         return tmdb_titles(self.run.CACHE, src)
 
     # ---- "Find show": search all sources for a title (nothing is chosen here; the user picks) ----
-    def find_show(self, title: str, season: int, kinds=model.SOURCES, alt_titles=()) -> dict:
+    def find_show(self, title: str, kinds=model.SOURCES, alt_titles=()) -> dict:
         """-> {kind: [candidate dict] | "error text"}. Site candidates: {title, url, kind, status} from the
         site's own /?s= search (one polite fetch each; animekill, whose search is JS-only: its anime sitemap plus
         up to 4 series pages to drop short dramas, via `worker site-search`). YouTube: {id, title, url, kind, se}
@@ -671,12 +671,12 @@ class EngineCore:
             for n, name in enumerate(names):
                 if n:
                     self.log(f"Find show: {kind}: nothing under the previous name, trying '{name}' ...")
-                out[kind] = self._find_kind(kind, name, season)
+                out[kind] = self._find_kind(kind, name)
                 if out[kind]:
                     break
         return out
 
-    def _find_kind(self, kind: str, title: str, season: int):
+    def _find_kind(self, kind: str, title: str):
         """One source, one name -> [candidates] | [] (nothing) | "error text"."""
         from donghua import discovered
         from donghua.sources import animekhor, animexin, donghuastream, lmanime
@@ -708,10 +708,10 @@ class EngineCore:
             path = os.path.join(r.WORK, "find_yt.json")
             if os.path.isfile(path):
                 os.remove(path)
-            q = f"ytsearch20:{title} season {int(season)}"
+            q = f"ytsearch20:{title}"
             if self._worker(self.env, "flat", q, "/work/find_yt.json") != 0 or not os.path.isfile(path):
                 return "search failed (see the log)"
-            return discovered.youtube_candidates(r.jload("find_yt.json"), title, season,
+            return discovered.youtube_candidates(r.jload("find_yt.json"), title, None,
                                                  self.cfg.min_minutes, self.cfg.max_minutes)
         return "unknown source"
 

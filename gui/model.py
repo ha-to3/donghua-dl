@@ -373,7 +373,7 @@ def source_tooltip(kind: str, configured, selection: str | None = "") -> str:
 # ---- v7.10: the user selects ONE show+season; nothing else is scanned ----
 NO_SELECTION_TEXT = "No show selected - use Find show"
 # v7.15: with no show selected the source boxes are free (they feed Find show); ticks are remembered in gui_prefs.json
-FREE_SOURCES_TIP = "Sources used by Find show. Scan needs a show."
+FREE_SOURCES_TIP = "Sources used by Find show. Scanning needs a show."
 FREE_DEFAULT_TICKS = {"animexin": True, "animekhor": True, "lmanime": True, "animekill": True, "donghuastream": True,
                       "youtube": False}
 

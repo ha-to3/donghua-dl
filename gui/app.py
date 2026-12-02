@@ -208,9 +208,9 @@ class FindThread(QThread):
     found = pyqtSignal(dict)
     failed = pyqtSignal(str)
 
-    def __init__(self, engine, title, season, alt_titles=(), kinds=None):
+    def __init__(self, engine, title, alt_titles=(), kinds=None):
         super().__init__()
-        self.engine, self.title, self.season, self.alt_titles = engine, title, season, tuple(alt_titles)
+        self.engine, self.title, self.alt_titles = engine, title, tuple(alt_titles)
         self.kinds = tuple(kinds) if kinds is not None else None    # v7.14: only the ticked sources are requested
 
     def run(self):
@@ -218,7 +218,7 @@ class FindThread(QThread):
             kw = {"kinds": self.kinds} if self.kinds is not None else {}
             if self.alt_titles:
                 kw["alt_titles"] = self.alt_titles
-            res = self.engine.find_show(self.title, self.season, **kw)
+            res = self.engine.find_show(self.title, **kw)
             self.found.emit(res)
         except Exception as exc:
             self.failed.emit(str(exc) or type(exc).__name__)
@@ -470,8 +470,8 @@ class MainWindow(QWidget):
         self.show_title = QLabel("Show:")
         self.show_name = QLabel("")
         self.recent_btn = QPushButton("Recent")
-        self.recent_btn.setToolTip("Shows you picked before (and settings.ini presets). Choosing one only selects it - "
-                                   "nothing is scanned until you press Scan. Right-click an entry to forget it.")
+        self.recent_btn.setToolTip("Shows you picked before (and settings.ini presets). Choosing one selects it and starts "
+                                   "the scan. Right-click an entry to forget it.")
         self.recent_menu = RecentMenu(self)
         self.recent_menu.forget_requested.connect(self.forget_recent)
         self.recent_btn.setMenu(self.recent_menu)
@@ -491,12 +491,11 @@ class MainWindow(QWidget):
                                  + " and pick the sources to use")
         self.find_btn.clicked.connect(self.open_find)
         top.addWidget(self.find_btn)
-        self.scan_btn = QPushButton("Scan")
-        self.scan_btn.clicked.connect(self.start_scan)
-        # v7.16: "Rescan fresh" ignores the probe cache for one scan; "Cancel scan" stops every source
-        self.fresh_btn = QPushButton("Rescan fresh")
-        self.fresh_btn.setToolTip("Scan again without the probe cache (every mirror is probed again, the cache "
-                                  "is refreshed)")
+        # choosing a show scans it at once; "Rescan" scans the selected show again WITHOUT the probe cache
+        # (v7.16 fresh scan); "Cancel scan" stops every source
+        self.fresh_btn = QPushButton("Rescan")
+        self.fresh_btn.setToolTip("Scan the selected show again without the cache (every mirror is probed again, "
+                                  "the cache is refreshed)")
         self.fresh_btn.clicked.connect(lambda: self.start_scan(fresh=True))
         self.cancel_scan_btn = QPushButton("Cancel scan")
         self.cancel_scan_btn.setToolTip("Stop all sources now (no worker container is left running)")
@@ -506,11 +505,10 @@ class MainWindow(QWidget):
         self.dl_btn.clicked.connect(self.on_dl_clicked)
         self.import_btn = QPushButton("Import staged now")
         self.import_btn.clicked.connect(self.on_import_clicked)
-        for b in (self.scan_btn, self.dl_btn):
+        for b in (self.fresh_btn, self.dl_btn):
             b.setMinimumWidth(110)
             top.addWidget(b)
-            if b is self.scan_btn:
-                top.addWidget(self.fresh_btn)
+            if b is self.fresh_btn:
                 top.addWidget(self.cancel_scan_btn)
         # v7.20: downloads at the same time; remembered in settings.ini [general] max_parallel_downloads
         self.parallel_spin = QSpinBox()
@@ -598,7 +596,7 @@ class MainWindow(QWidget):
         pl.addLayout(bulk)
         pl.addWidget(self.tree, 1)
 
-        self.hint = QLabel("Pick the sources, then press Scan.")
+        self.hint = QLabel("Find a show or pick one from Recent: choosing it starts the scan.")
         self.hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.stack = QStackedWidget()
         self.stack.addWidget(self.hint)
@@ -748,9 +746,9 @@ class MainWindow(QWidget):
             self.hint.setText(NO_SHOWS_MESSAGE)
             self.on_log(NO_SHOWS_MESSAGE)
         elif not label:
-            self.hint.setText(m.NO_SELECTION_TEXT + " (or pick one from Recent), then press Scan.")
+            self.hint.setText(m.NO_SELECTION_TEXT + " (or pick one from Recent): choosing a show starts the scan.")
         else:
-            self.hint.setText(f"{label}: pick the sources, then press Scan.")
+            self.hint.setText(f"{label}: tick the sources, then press Rescan.")
 
     # ---- show selection (v7.10): one show+season, this session only ----
     def selection_locked(self):
@@ -764,7 +762,7 @@ class MainWindow(QWidget):
             act.setData(e["section"] if e["remembered"] else "")
             act.setCheckable(True)
             act.setChecked(e["section"] == self.engine.selection)
-            act.triggered.connect(lambda _c=False, s=e["section"]: self.select_show(s))
+            act.triggered.connect(lambda _c=False, s=e["section"]: self.pick_show(s))
         if not entries:
             self.recent_menu.addAction("(nothing remembered yet - use Find show)").setEnabled(False)
         else:
@@ -786,6 +784,24 @@ class MainWindow(QWidget):
         self.apply_sources()
         self.refresh()
         return True
+
+    def pick_show(self, section):
+        """Recent pick / Find show "Use this show": select the show AND start the normal (cached) scan.
+        Returns True when the scan started; otherwise the reason is on the status line (never silent)."""
+        if self.selection_locked():
+            self._refuse("A scan or download is running - wait for it to finish (or cancel it), then pick the show.")
+            return False
+        self.select_show(section)
+        if not self.kinds():
+            self._refuse(NO_SOURCE_TICKED + ", then press Rescan.")
+            return False
+        self.start_scan()
+        return self.busy
+
+    def _refuse(self, text):
+        self.message.setText(text)
+        self.message.setToolTip(text)
+        self.on_log(text)
 
     def forget_recent(self, section):
         if self.selection_locked():
@@ -819,8 +835,7 @@ class MainWindow(QWidget):
         else:
             self.dl_btn.setText(m.download_label(n))
             self.dl_btn.setEnabled(m.download_enabled(n, self.busy))
-        self.scan_btn.setEnabled(not self.busy and bool(self.engine.selection) and bool(self.kinds()))
-        self.fresh_btn.setEnabled(self.scan_btn.isEnabled())
+        self.fresh_btn.setEnabled(not self.busy and bool(self.engine.selection) and bool(self.kinds()))
         scanning = self.busy and getattr(self, "_scan_thread", None) is not None
         self.cancel_scan_btn.setVisible(scanning)
         self.fresh_btn.setVisible(not scanning)
@@ -1006,7 +1021,14 @@ class MainWindow(QWidget):
 
     # ---- scan ----
     def start_scan(self, fresh=False):
-        if self.busy or not self.kinds() or not self.engine.selection:
+        if self.busy:
+            self._refuse("A scan or download is already running - wait for it to finish (or cancel it).")
+            return
+        if not self.engine.selection:
+            self._refuse(m.NO_SELECTION_TEXT)
+            return
+        if not self.kinds():
+            self._refuse(NO_SOURCE_TICKED + ", then press Rescan.")
             return
         self.after_text = ""
         t = ScanThread(self.engine, self.kinds(), self.engine.selection, fresh=bool(fresh))
@@ -1188,10 +1210,11 @@ NO_SOURCE_TICKED = "Tick at least one source in the main window"
 
 class FindDialog(QDialog):
     """Find show (v7.7). With a TMDB key in .env: 1) title -> TMDB results (radio rows, posters), 2) the picked series
-    fills a season list, 3) the picked season runs the per-site search (TMDB name first, then its other titles) and
-    suggests the lmanime episode offset. Without a key (or when TMDB fails) it is the old title + season box flow.
-    Nothing is auto-chosen except the YouTube fallback, which is ticked when it found the show; Save picks writes
-    only the ticked picks (+ tmdb_id) to shows_discovered.ini."""
+    runs the per-site search at once (TMDB name first, then its other titles). Without a key (or when TMDB fails) the
+    typed title is searched on the sites directly. There is no season input: the sites list each season as its own
+    series page, the user picks the page, and a new pick is saved with season 1 (the season of an earlier pick of the
+    same show is kept). Nothing is auto-chosen except the YouTube fallback, which is ticked when it found the show;
+    Save picks writes only the ticked picks (+ tmdb_id) to shows_discovered.ini."""
 
     def __init__(self, win):
         super().__init__(win)
@@ -1207,13 +1230,9 @@ class FindDialog(QDialog):
         self.title = QLineEdit()
         self.title.setPlaceholderText("Show title, e.g. Renegade Immortal")
         self.title.returnPressed.connect(self.search)
-        self.season = QSpinBox()
-        self.season.setRange(1, 99)
-        self.season.setPrefix("Season ")
         self.go = QPushButton("Search")
         self.go.clicked.connect(self.search)
         row.addWidget(self.title, 1)
-        row.addWidget(self.season)
         row.addWidget(self.go)
         lay.addLayout(row)
         srow = QHBoxLayout()                     # v7.15: the sources of the site search (start from the main window)
@@ -1232,17 +1251,13 @@ class FindDialog(QDialog):
         self.hits.setIconSize(QSize(POSTER_W, POSTER_H))
         self.hits.setMinimumHeight(3 * (POSTER_H + 8))
         self.hits.itemSelectionChanged.connect(self.on_hit_picked)
-        self.seasons = QListWidget()             # step 2: seasons of the picked series
-        self.seasons.setMaximumHeight(130)
-        self.seasons.itemSelectionChanged.connect(self.on_season_picked)
-        self.tree = QTreeWidget()                # step 3: per-site results
+        self.tree = QTreeWidget()                # step 2: per-site results
         self.tree.setColumnCount(3)
         self.tree.setHeaderLabels(["Found", "S/E / type", "URL"])
         self.tree.setColumnWidth(0, 380)
         self.tree.setColumnWidth(1, 110)
         self.tree.itemChanged.connect(self.on_changed)
         lay.addWidget(self.hits, 2)
-        lay.addWidget(self.seasons)
         lay.addWidget(self.tree, 4)
         self.note = QLabel()
         self.note.setWordWrap(True)
@@ -1261,8 +1276,8 @@ class FindDialog(QDialog):
         bot.addWidget(self.offsets, 1)
         bot.addStretch(1)
         self.save = QPushButton("Use this show")
-        self.save.setToolTip("Select this show + season for scanning (with the ticked sites and offsets) and remember "
-                             "the pick in shows_discovered.ini. Nothing is scanned until you press Scan.")
+        self.save.setToolTip("Select this show for scanning (with the ticked sites and offsets) and remember "
+                             "the pick in shows_discovered.ini, then start the scan.")
         self.save.setEnabled(False)
         self.save.clicked.connect(self.save_picks)
         close = QPushButton("Close")
@@ -1270,12 +1285,13 @@ class FindDialog(QDialog):
         bot.addWidget(self.save)
         bot.addWidget(close)
         lay.addLayout(bot)
-        self._query = ("", 1)
+        self._query = ("",)
+        self._season = 1                         # saved default_season of a new pick (not asked; see the class doc)
         self._tmdb_id = 0
         self._remembered = {}
         self._searched = tuple(m.SOURCES)
         self._set_mode(self.tmdb_on)
-        self.note.setText("Type a title and press Search. TMDB lists the series, then its seasons; the sites are "
+        self.note.setText("Type a title and press Search. TMDB lists the series; the sites are "
                           "searched" + ("." if getattr(win.engine, "lite", False) else " through the VPN.")
                           if self.tmdb_on else self._no_key_text())
 
@@ -1286,14 +1302,11 @@ class FindDialog(QDialog):
         return tmdb.MISSING_TEXT
 
     def _set_mode(self, tmdb_on):
-        """TMDB mode: results list + season list (no season box). Manual mode: the old title + season box."""
+        """TMDB mode: results list, the picked series is searched. Manual mode: the typed title is searched."""
         self.tmdb_on = tmdb_on
-        self.season.setVisible(not tmdb_on)
         self.hits.setVisible(tmdb_on)
-        self.seasons.setVisible(tmdb_on)
         if not tmdb_on:
             self.hits.clear()
-            self.seasons.clear()
 
     def _busy(self, text):
         self.go.setEnabled(False)
@@ -1312,12 +1325,11 @@ class FindDialog(QDialog):
         if not t or self.thread is not None:
             return
         if not self.tmdb_on:
-            self._site_search(t, self.season.value())
+            self._site_search(t)
             return
         self.tree.clear()
-        self.seasons.clear()
         self.hits.clear()
-        self.series, self._tmdb_id, self._remembered = None, 0, {}
+        self.series, self._tmdb_id, self._remembered, self._season = None, 0, {}, 1
         self.offset_note.setText("")
         self._busy(f"Searching TMDB for '{t}' ... (direct)")
         th = TmdbThread(self.engine.tmdb_search, t)
@@ -1328,14 +1340,14 @@ class FindDialog(QDialog):
     def on_tmdb_failed(self, msg):
         self._done()
         self._set_mode(False)
-        self.note.setText(f"TMDB failed: {msg}. Using manual season - pick a season and press Search again.")
+        self.note.setText(f"TMDB failed: {msg}. Searching the sites by title - press Search again.")
 
     def on_hits(self, query, hits):
         self.hit_list = list(hits)
         if not self.hit_list:
             self._done()
             self._set_mode(False)
-            self.note.setText(f"TMDB found nothing for '{query}'. Using manual season - pick a season and Search again.")
+            self.note.setText(f"TMDB found nothing for '{query}'. Searching the sites by title - press Search again.")
             return
         self.hits.blockSignals(True)
         for h in self.hit_list:
@@ -1348,7 +1360,7 @@ class FindDialog(QDialog):
                     it.setIcon(QIcon(pm.scaled(POSTER_W, POSTER_H, Qt.AspectRatioMode.KeepAspectRatio,
                                                Qt.TransformationMode.SmoothTransformation)))
             if h.is_film:
-                it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsSelectable)    # a film has no seasons to list
+                it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsSelectable)    # a film is not a series
                 it.setForeground(QColor(T["muted"]))
             it.setData(Qt.ItemDataRole.UserRole, h.id)
             self.hits.addItem(it)
@@ -1356,7 +1368,7 @@ class FindDialog(QDialog):
         self._done()
         self.note.setText("Pick the series (donghua first; films are marked FILM and cannot be picked).")
 
-    # ---- step 2: picked series -> season list ----
+    # ---- step 2: picked series -> the per-site search ----
     def on_hit_picked(self):
         sel = self.hits.selectedItems()
         if not sel or self.thread is not None:
@@ -1366,13 +1378,12 @@ class FindDialog(QDialog):
             it = self.hits.item(i)
             it.setText(it.text().replace("\u25cf", "\u25cb", 1) if i != row else it.text().replace("\u25cb", "\u25cf", 1))
         self.series = None
-        self.seasons.clear()
         self.tree.clear()
         self.offset_note.setText("")
         self.save.setEnabled(False)
         hit = self.hit_list[row]
         self._tmdb_id = hit.id
-        self._busy(f"Loading the seasons of '{hit.name}' from TMDB ... (direct)")
+        self._busy(f"Loading '{hit.name}' from TMDB ... (direct)")
         th = TmdbThread(self.engine.tmdb_show, hit.id)
         th.done.connect(self.on_series)
         th.failed.connect(self.on_tmdb_failed)
@@ -1381,39 +1392,18 @@ class FindDialog(QDialog):
     def on_series(self, ser):
         from donghua import tmdb
         self.series = ser
-        self.seasons.blockSignals(True)
-        for s in ser.seasons:
-            it = QListWidgetItem(tmdb.season_text(s))
-            it.setData(Qt.ItemDataRole.UserRole, s.number)
-            if s.special:
-                it.setForeground(QColor(T["muted"]))
-            self.seasons.addItem(it)
-        self.seasons.blockSignals(False)
         self._done()
         self.title.setText(ser.name)
-        self.note.setText(f"{ser.name}: pick the season to search on the sites.")
-
-    # ---- step 3: picked season -> the per-site search ----
-    def on_season_picked(self):
-        from donghua import tmdb
-        sel = self.seasons.selectedItems()
-        if not sel or self.series is None or self.thread is not None:
-            return
-        num = sel[0].data(Qt.ItemDataRole.UserRole)
-        off = tmdb.suggest_offset(self.series, num)
-        rem = self.engine.remembered(self._tmdb_id or self.series.id, num, self.series.name)
+        rem = self.engine.remembered(self._tmdb_id or ser.id, None, ser.name)    # any season: none is asked for
         self._remembered = rem
-        if rem.get("offsets"):          # v7.10: what the user used last time beats the TMDB suggestion
+        self._season = rem.get("season") or 1
+        if rem.get("offsets"):          # v7.10: what the user used last time
             self.offsets.setText(", ".join(f"{k}={v}" for k, v in rem["offsets"].items()))
-            self.offset_note.setText(
-                "Offsets remembered from your last pick" + (f" (TMDB would suggest lmanime={off})." if off else ".")
-                + " Edit them if needed.")
+            self.offset_note.setText("Offsets remembered from your last pick. Edit them if needed.")
         else:
-            self.offsets.setText(f"lmanime={off}" if off else "")
-            self.offset_note.setText(
-                f"lmanime episode offset {off}: from TMDB (episodes of the earlier seasons). A suggestion only - edit it "
-                f"if your Sonarr numbering differs." if off else "")
-        self._site_search(self.series.name, num, tmdb.title_candidates(self.series)[1:])
+            self.offsets.setText("")
+            self.offset_note.setText("")
+        self._site_search(ser.name, tmdb.title_candidates(ser)[1:])
 
     def _ticked_kinds(self):
         """v7.15: the sources ticked in THIS dialog's row (read at search start, m.SOURCES order, YouTube last)."""
@@ -1438,7 +1428,7 @@ class FindDialog(QDialog):
             pass
         super().closeEvent(ev)
 
-    def _site_search(self, title, season, alts=()):
+    def _site_search(self, title, alts=()):
         kinds = self._ticked_kinds()
         if not kinds:
             self.tree.clear()
@@ -1446,10 +1436,10 @@ class FindDialog(QDialog):
             self.note.setText(NO_SOURCE_TICKED)      # nothing is sent: no thread, no VPN
             return
         self.tree.clear()
-        self._query = (title, season)
+        self._query = (title,)
         self._searched = tuple(kinds)
-        self._busy(f"Searching '{title}' season {season} on " + ", ".join(SOURCE_LABELS[k] for k in kinds) + " ...")
-        self.thread = FindThread(self.engine, title, season, tuple(alts), kinds)
+        self._busy(f"Searching '{title}' on " + ", ".join(SOURCE_LABELS[k] for k in kinds) + " ...")
+        self.thread = FindThread(self.engine, title, tuple(alts), kinds)
         self.win._track(self.thread)
         self.thread.found.connect(self.on_found)
         self.thread.failed.connect(self.on_failed)
@@ -1487,7 +1477,7 @@ class FindDialog(QDialog):
                 top.setFirstColumnSpanned(True)
                 continue
             if kind == "youtube":
-                pick = QTreeWidgetItem([f"YouTube search: '{self._query[0]} S{self._query[1]}' (fallback)",
+                pick = QTreeWidgetItem([f"YouTube search: '{self._query[0]}' (fallback)",
                                         plural(sum(1 for v in got if v['kind'] == 'episode'), "episode"), ""])
                 pick.setFlags(pick.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                 # the fallback is ticked when it found the show (it is only ever used when no site has the episode)
@@ -1549,14 +1539,18 @@ class FindDialog(QDialog):
             # v7.14: a remembered offset of an unticked (not searched) source is left as stored, not rewritten
             offsets = {k: v for k, v in offsets.items() if k in self._searched or k in picks}
             if self.series is not None and self._tmdb_id:
-                sec = self.engine.save_pick(self._query[0], self._query[1], picks, offsets, tmdb_id=self._tmdb_id)
+                sec = self.engine.save_pick(self._query[0], self._season, picks, offsets, tmdb_id=self._tmdb_id)
             else:
-                sec = self.engine.save_pick(self._query[0], self._query[1], picks, offsets)
+                sec = self.engine.save_pick(self._query[0], self._season, picks, offsets)
         except Exception as exc:
             self.note.setText("Save failed: " + (str(exc) or type(exc).__name__))
             return
-        self.win.select_show(sec)               # v7.10: this pick becomes THE selection (nothing else is scanned)
+        started = self.win.pick_show(sec)        # this pick becomes THE selection and is scanned at once
         self.win.refresh()
-        self.note.setText(f"Using {self.engine.selection_label()} ({', '.join(picks)}); remembered in "
-                          f"shows_discovered.ini. Close this window and press Scan.")
+        if started:
+            self.note.setText(f"Using {self.engine.selection_label()} ({', '.join(picks)}); remembered in "
+                              f"shows_discovered.ini. Scanning now - you can close this window.")
+        else:
+            self.note.setText(f"Remembered {self.engine.selection_label()} in shows_discovered.ini, but the scan "
+                              f"did not start: {self.win.message.text()}")
         self.save.setEnabled(False)

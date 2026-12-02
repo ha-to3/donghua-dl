@@ -1,7 +1,8 @@
 """donghua-dl lite GUI entry point (windowed). Same window as the Docker build, minus the VPN, plus Get tools.
 
-First run: a 3-step wizard (download folder -> first show via Find show -> Get tools). It opens only when no show is
-configured or tools are missing, and can be skipped (Cancel). A missing tool never crashes the window.
+First run: a 2-step wizard (download folder -> Get tools). It opens only when tools are missing and can be skipped
+(Cancel). Find show is never part of setup: the main window's Find show button does that once the tools are there.
+A missing tool never crashes the window.
 """
 from __future__ import annotations
 
@@ -16,7 +17,7 @@ if not getattr(sys, "frozen", False):      # run as a script from source: the pr
 APP_ID = "donghua-dl.lite"
 ICON_REL = os.path.join("gui", "assets", "app_icon.ico")
 TITLE = "donghua-dl"
-STEPS = ("folder", "show", "tools")
+STEPS = ("folder", "tools")
 
 
 def icon_path() -> str:
@@ -47,8 +48,8 @@ def fatal(msg: str) -> int:
 
 
 def needs_wizard(engine) -> bool:
-    """The wizard opens only for a first run: no show configured yet, or tools missing."""
-    return not (engine.cfg and engine.cfg.sources) or bool(engine.tools_missing())
+    """The wizard opens only for real setup needs: a tool is missing. No configured show never opens it."""
+    return bool(engine.tools_missing())
 
 
 def _build_wizard():
@@ -77,12 +78,11 @@ def _build_wizard():
                 self.steps[name] = page
                 self.setPage(sid, page)
             self._folder_page(self.steps["folder"])
-            self._show_page(self.steps["show"])
             self._tools_page(self.steps["tools"])
 
         # step 1: where the downloads go
         def _folder_page(self, page):
-            page.setTitle("Step 1 of 3 - download folder")
+            page.setTitle("Step 1 of 2 - download folder")
             page.setSubTitle("Finished episodes are saved here.")
             lay = QVBoxLayout(page)
             row = QHBoxLayout()
@@ -118,34 +118,9 @@ def _build_wizard():
             self.folder_note.setText("")
             return True
 
-        # step 2: the first show, through the existing Find show dialog
-        def _show_page(self, page):
-            page.setTitle("Step 2 of 3 - your first show")
-            page.setSubTitle("Search the title and pick the sites to use. You can skip this and do it later.")
-            lay = QVBoxLayout(page)
-            self.find_btn = QPushButton("Find show...")
-            self.find_btn.setObjectName("wizard_find")
-            self.find_btn.clicked.connect(self.open_find)
-            self.show_note = QLabel("")
-            self.show_note.setWordWrap(True)
-            lay.addWidget(self.find_btn, 0, Qt.AlignmentFlag.AlignLeft)
-            lay.addWidget(self.show_note)
-
-        def open_find(self):
-            self.win.open_find()
-            self.update_show_note()
-
-        def update_show_note(self):
-            try:
-                self.engine.load_config()
-            except Exception:       # noqa: BLE001
-                return
-            n = len({s.name for s in self.engine.cfg.sources})
-            self.show_note.setText(f"{n} show(s) saved." if n else "")
-
-        # step 3: the tools
+        # step 2: the tools
         def _tools_page(self, page):
-            page.setTitle("Step 3 of 3 - tools")
+            page.setTitle("Step 2 of 2 - tools")
             page.setSubTitle("yt-dlp, ffmpeg and deno are downloaded once into the tools folder.")
             lay = QVBoxLayout(page)
             self.tools_btn = QPushButton("Get tools")

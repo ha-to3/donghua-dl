@@ -27,7 +27,7 @@ MAX_HITS = 10                     # search results shown
 DETAIL_HITS = 6                   # results that get a details call (season count) and a poster
 MAX_SEASONS = 15                  # season calls per show (episode dates / names)
 ENV_KEYS = ("TMDB_READ_TOKEN", "TMDB_API_KEY")
-MISSING_TEXT = ("TMDB key missing - add TMDB_API_KEY or TMDB_READ_TOKEN to .env. Using manual season.")
+MISSING_TEXT = ("TMDB key missing - add TMDB_API_KEY or TMDB_READ_TOKEN to .env. Searching the sites by title only.")
 ANIMATION = 16                    # TMDB genre id
 NATIONALITY = {"CN": "Chinese", "HK": "Chinese", "TW": "Taiwanese", "JP": "Japanese", "KR": "Korean",
                "US": "American", "GB": "British", "TH": "Thai"}

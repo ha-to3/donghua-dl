@@ -100,18 +100,19 @@ def save_pick(path: str, title: str, season: int, picks: dict, offsets: dict | N
     return sec
 
 
-def youtube_candidates(flat, title: str, season: int, min_min=8, max_min=35) -> list:
-    """worker `flat` items of a `ytsearchN:<title> season <n>` search -> the hits naming the show, with the
-    playlist parser's verdict: [{id, title, url, kind, se}]. Non-matching shows are dropped; videos of another
-    season are kept but labeled so the user sees them."""
+def youtube_candidates(flat, title: str, season: int | None = None, min_min=8, max_min=35) -> list:
+    """worker `flat` items of a `ytsearchN:<title>` search -> the hits naming the show, with the
+    playlist parser's verdict: [{id, title, url, kind, se}]. Non-matching shows are dropped. Find show passes no
+    season (a title without a season number reads as season 1); with a season, videos of another season are kept
+    but labeled so the user sees them."""
     out = []
     for i in flat:
         t = i.get("title") or ""
         if not i.get("id") or not matches_show(t, title):
             continue
         p = classify(t, i.get("duration"), min_min, max_min)
-        s = p.season if p.season is not None else int(season)
-        kind = p.kind if p.kind != "episode" or s == int(season) else "other season"
+        s = p.season if p.season is not None else int(season or 1)
+        kind = p.kind if p.kind != "episode" or season is None or s == int(season) else "other season"
         se = f"S{s:02d}E{p.episode:02d}" if p.kind == "episode" and p.episode is not None else "-"
         out.append({"id": i["id"], "title": t, "url": f"https://www.youtube.com/watch?v={i['id']}",
                     "kind": kind, "se": se})
@@ -132,10 +133,18 @@ def sections(path: str) -> list:
     return [s for s in _read(path).sections() if s.startswith("source:")]
 
 
-def find_section(path: str, tmdb_id: int | None, season: int, title: str = "") -> str:
+def find_section(path: str, tmdb_id: int | None, season: int | None, title: str = "") -> str:
     """The remembered section for this pick: same tmdb_id + default_season when the id is known, else the
-    title+season section name. '' when nothing was remembered."""
+    title+season section name. '' when nothing was remembered. season=None (Find show no longer asks for one):
+    the one section with this tmdb_id, else the one whose series name matches the title ('' when several)."""
     cp = _read(path)
+    if season is None:
+        by_id = [sec for sec in cp.sections() if sec.startswith("source:") and tmdb_id
+                 and cp[sec].get("tmdb_id", "").strip() == str(int(tmdb_id))]
+        by_name = [sec for sec in cp.sections() if sec.startswith("source:") and title
+                   and name_key(cp[sec].get("series", "")) == name_key(title)]
+        hits = by_id or by_name
+        return hits[0] if len(hits) == 1 else ""      # two seasons of one show are ambiguous: remember nothing
     if tmdb_id:
         for sec in cp.sections():
             c = cp[sec]
@@ -146,8 +155,9 @@ def find_section(path: str, tmdb_id: int | None, season: int, title: str = "") -
     return sec if sec and cp.has_section(sec) else ""
 
 
-def remembered(path: str, tmdb_id: int | None, season: int, title: str = "") -> dict:
-    """Remembered pick of a show+season -> {"section", "urls": {kind: url}, "offsets": {kind: int}} ({} if none)."""
+def remembered(path: str, tmdb_id: int | None, season: int | None = None, title: str = "") -> dict:
+    """Remembered pick of a show (+season when given) -> {"section", "season", "urls": {kind: url},
+    "offsets": {kind: int}} ({} if none). "season" is the section's default_season (1 when unreadable)."""
     sec = find_section(path, tmdb_id, season, title)
     if not sec:
         return {}
@@ -160,7 +170,11 @@ def remembered(path: str, tmdb_id: int | None, season: int, title: str = "") -> 
                 offsets[k] = int(c[f"{k}_episode_offset"])
         except ValueError:
             pass
-    return {"section": sec, "urls": urls, "offsets": offsets}
+    try:
+        sea = int(c.get("default_season", "1"))
+    except ValueError:
+        sea = 1
+    return {"section": sec, "season": sea, "urls": urls, "offsets": offsets}
 
 
 def forget(path: str, section: str) -> bool:

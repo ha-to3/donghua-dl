@@ -7,8 +7,8 @@ This app finds new English-subbed donghua (Chinese anime) episodes on animexin, 
 ## Quick start
 1. Download `donghua-dl-<version>-windows-x64.zip` or `-linux-x64.tar.gz` from [Releases](https://github.com/ha-to3/donghua-dl/releases) and check it against the `.sha256` file next to it (`Get-FileHash <file> -Algorithm SHA256` on Windows, `sha256sum -c <file>.sha256` on Linux).
 2. Extract it anywhere and start `donghua-dl.exe` (Windows) or `./donghua-dl` (Linux). The Windows build is not code-signed; if SmartScreen warns, click "More info", then "Run anyway".
-3. The first-run wizard asks for a download folder (default `Videos/donghua-dl`), your first show ("Find show..."), and the helper tools ("Get tools"). "Skip" leaves them for later.
-4. Press **Scan**, tick the episodes you want, then press **Download N**. Nothing downloads before that.
+3. The first-run wizard asks for a download folder (default `Videos/donghua-dl`) and the helper tools ("Get tools"). "Skip" leaves them for later. Then press "Find show..." in the main window, pick the series and sites, and press "Use this show".
+4. The scan starts by itself when you choose a show ("Use this show" or a pick from "Recent"); "Rescan" scans again without the cache. Tick the episodes you want, then press **Download N**. Nothing downloads before that.
 ### Helper tools
 "Get tools" installs yt-dlp (with its ejs package), ffmpeg, ffprobe and deno. Each file is checked against the publisher's SHA-256 list and discarded if it does not match. Sites change often, so update yt-dlp regularly: "Update tools" in the window, or `donghua-dl-cli --update-tools`.
 ### Where things live
@@ -32,7 +32,7 @@ This app finds new English-subbed donghua (Chinese anime) episodes on animexin, 
 `soft-only` also deletes a download without an English soft subtitle track. `--offline-titles` is accepted and ignored.
 ## Titles (optional)
 Without titles, files are named `Show - S01E12.mkv` (plus `Show - S01E12.en.srt`). With them: `Show - S01E12 - Title WEBDL-1080p.mkv`. A title added later never triggers a second download.
-- **TMDB:** put `TMDB_READ_TOKEN` or `TMDB_API_KEY` in `.env`. "Find show" then lists series, seasons and episode names.
+- **TMDB:** put `TMDB_READ_TOKEN` or `TMDB_API_KEY` in `.env`. "Find show" then lists series and episode names.
 - **Sonarr:** settings dialog (cogwheel), "Use Sonarr ...", or `SONARR_URL` and `SONARR_API_KEY` in `.env`. Nothing Sonarr-related runs until a URL is set.
 ## Download rules
 - **1080p only.** Default `min_1080_rule = width_or_height`: width at least 1900 or height at least 1060 (covers cropped ultrawide). `strict_height` needs exactly 1080. ffprobe re-checks every file; failures are deleted and reported as `no-1080p`.
