@@ -22,11 +22,15 @@ import time
 import urllib.error
 import urllib.request
 from typing import Callable, Optional
+from urllib.parse import urlsplit
+
+from . import cffi_session
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
       "Chrome/124.0.0.0 Safari/537.36")
 FORBIDDEN = "blackhole"        # bot trap: never request such a URL
 FLARE_OFF_TEXT = "enable flaresolverr to use this site"   # [network] flaresolverr = off and a challenge page was seen
+LITE_BLOCK_TEXT = "needs Docker mode with FlareSolverr - see README"   # lite build (DONGHUA_LITE=1): no bypass exists
 BLOCK_STATUS = (403, 503, 429)
 # Markers of an interstitial challenge. Deliberately NOT '/cdn-cgi/challenge-platform' alone: Cloudflare injects
 # that script into ordinary pages too.
@@ -88,8 +92,10 @@ def default_bypass():
 
 class Fetcher:
     def __init__(self, cache_dir: str, min_gap: float = 1.5, max_requests: int = 40, timeout: float = 30,
-                 bypass="env"):
-        """bypass: callable(url) -> html, None/False = none, 'env' = FlareSolverr from $FLARESOLVERR_URL if set."""
+                 bypass="env", site: str = ""):
+        """bypass: callable(url) -> html, None/False = none, 'env' = FlareSolverr from $FLARESOLVERR_URL if set.
+        site: the source kind (animexin ...) named in the lite build's challenge message; default = the URL's host."""
+        self.site = site
         self.cache_dir = cache_dir
         self.min_gap = max(1.5, min_gap)       # hard floor: never faster than 1.5 s
         self.max_requests = max_requests
@@ -113,10 +119,18 @@ class Fetcher:
             time.sleep(wait)
         self.requests += 1
 
-    def _raw(self, url: str):
-        """-> (status, body, headers). HTTP error statuses are returned, not raised."""
-        req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "text/html,*/*;q=0.8",
-                                                   "Accept-Language": "en-US,en;q=0.9"})
+    def _raw(self, url: str, referer: Optional[str] = None):
+        """-> (status, body, headers). HTTP error statuses are returned, not raised. A curl_cffi session that looks
+        like Chrome is used when curl_cffi can be imported, else plain urllib (same headers, same contract)."""
+        headers = {"User-Agent": UA, "Accept": "text/html,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.9"}
+        if referer:
+            headers["Referer"] = referer
+        if cffi_session.available():
+            try:                       # the impersonated browser brings its own matching User-Agent
+                return cffi_session.get(url, {k: v for k, v in headers.items() if k != "User-Agent"}, self.timeout)
+            finally:
+                self._last = time.monotonic()
+        req = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
                 return (getattr(r, "status", 200),
@@ -138,6 +152,8 @@ class Fetcher:
 
     def _solve(self, url: str) -> str:
         """Challenge seen: FlareSolverr, one retry, then the source is stopped."""
+        if os.environ.get("DONGHUA_LITE") == "1":            # lite build: no FlareSolverr exists, stop this source at once
+            raise self._stop(f"{self.site or urlsplit(url).hostname or 'this site'} {LITE_BLOCK_TEXT}")
         if not self.bypass:
             if os.environ.get("DONGHUA_FLARESOLVERR_MODE", "").strip().lower() == "off":   # settings.ini flaresolverr = off
                 raise self._stop(f"challenge page at {url} - {FLARE_OFF_TEXT}")
@@ -157,7 +173,7 @@ class Fetcher:
                 last = str(exc)[:200]
         raise self._stop(f"challenge at {url} not solved after 2 attempts: {last}")
 
-    def get(self, url: str, use_cache: bool = True) -> str:
+    def get(self, url: str, use_cache: bool = True, referer: Optional[str] = None) -> str:
         if FORBIDDEN in url.lower():
             raise FetchError(f"refusing to request a '{FORBIDDEN}' URL: {url}")
         p = self._path(url)
@@ -167,7 +183,7 @@ class Fetcher:
         if self.blocked:
             raise SourceBlocked(f"source stopped earlier in this run: {self.blocked}")
         self._spend()
-        status, body, headers = self._raw(url)
+        status, body, headers = self._raw(url, referer) if referer else self._raw(url)
         if is_challenge(body, headers):
             body = self._solve(url)
         elif status in BLOCK_STATUS:

@@ -7,7 +7,7 @@ import os
 import re
 from dataclasses import dataclass, field
 
-from . import netmode, subspref
+from . import netsettings, subspref
 from .quality import DEFAULT_RULE, RULES
 
 
@@ -192,9 +192,9 @@ def load(path: str, discovered: str | None = None) -> Settings:
         max_parallel_downloads=parse_parallel_downloads(read_key(cp, "max_parallel_downloads", "str", "")),   # v7.20
     )
     s.vpn_container = read_key(cp, "vpn_container", "str", "").strip()          # v7.23: bad values log + fall back
-    s.vpn = netmode.parse_vpn(read_key(cp, "vpn", "str", ""), s.vpn_container)
+    s.vpn = netsettings.parse_vpn(read_key(cp, "vpn", "str", ""), s.vpn_container)
     s.vpn_set = any(cp.has_option(n, "vpn") for n in (SECTION_OF["vpn"], "general"))
-    s.flaresolverr = netmode.parse_flaresolverr(read_key(cp, "flaresolverr", "str", ""))
+    s.flaresolverr = netsettings.parse_flaresolverr(read_key(cp, "flaresolverr", "str", ""))
     if s.min_1080_rule not in RULES:
         raise ValueError(f"min_1080_rule must be one of {RULES}, got {s.min_1080_rule!r}")
     for kind in BUDGET_KINDS:           # v7.22: empty / missing = the shared request_budget

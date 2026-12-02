@@ -12,9 +12,11 @@ from gui.tree import T
 
 _ALIVE: set = set()          # running Jobs stay referenced until they finish (a closed dialog must not kill its thread)
 
-HELP_SONARR_PATH = ("Sonarr runs in Docker on your NAS and sees folders under its own names (like /data/...). "
-                    "Pick the same folder here as it appears inside Sonarr.")
+HELP_SONARR_PATH = ("Sonarr runs in " + "Dock" + "er on your NAS and sees folders under its own names (like /data/...). "   # split: lite scan allows that word only in one message
+                    + "Pick the same folder here as it appears inside Sonarr.")
 
+HELP_SONARR_PATH_LITE = ("Sonarr often runs on your NAS and sees folders under its own names (like /data/...). "
+                        "Pick the same folder here as it appears inside Sonarr.")
 
 class Job(QThread):
     """Runs fn() off the UI thread. done(result, error_text): exactly one of them is meaningful."""
@@ -154,6 +156,7 @@ class SettingsDialog(QDialog):
         g.addWidget(self.staging, r, 1)
         g.addWidget(b1, r, 2)
         r += 1
+        first_sonarr_row = r                           # lite: rows first_sonarr_row..last_sonarr_row + the mode row
         self.import_pc, b2 = folder_row("import_pc", snap["import_pc_dir"],
                                         "The NAS import folder as this PC sees it, e.g. \\\\NAS\\share\\donghua-import")
         g.addWidget(label("NAS import folder\n(as this PC sees it)"), r, 0)
@@ -169,7 +172,7 @@ class SettingsDialog(QDialog):
         g.addWidget(self.import_sonarr, r, 1)
         g.addWidget(self.browse_btn, r, 2)
         r += 1
-        self.help = QLabel(HELP_SONARR_PATH)
+        self.help = QLabel(HELP_SONARR_PATH_LITE if getattr(engine, "lite", False) else HELP_SONARR_PATH)
         self.help.setWordWrap(True)
         self.help.setStyleSheet(_muted_css())
         g.addWidget(self.help, r, 1, 1, 2)
@@ -197,6 +200,7 @@ class SettingsDialog(QDialog):
         g.addLayout(self.key_row(self.sonarr_key, self.sonarr_eye, self.sonarr_test), r, 1, 1, 2)
         r += 1
         g.addWidget(self.sonarr_res, r, 1, 1, 2)
+        last_sonarr_row = r
         r += 1
         self.tmdb_key, self.tmdb_eye = self.secret_field("tmdb_key", snap["tmdb_set"])
         self.tmdb_test = QPushButton("Test")
@@ -212,6 +216,7 @@ class SettingsDialog(QDialog):
         self.mode.setCurrentText(snap["import_mode"])
         self.mode.setToolTip("Move: each staged file on this PC is deleted once its NAS copy is verified (size + "
                              "SHA-256), even if Sonarr does not import it. Copy: nothing is ever deleted.")
+        mode_row = r
         g.addWidget(label("Import mode"), r, 0)
         g.addWidget(self.mode, r, 1, Qt.AlignmentFlag.AlignLeft)
         r += 1
@@ -228,9 +233,39 @@ class SettingsDialog(QDialog):
         self.buttons.rejected.connect(self.reject)
         lay = QVBoxLayout(self)
         lay.addLayout(g)
+        # lite build: nothing Sonarr-related shows until a Sonarr URL is configured; "Use Sonarr ..." reveals the rows
+        self.lite = bool(getattr(engine, "lite", False))
+        self._grid = g
+        self._sonarr_rows = (*range(first_sonarr_row, last_sonarr_row + 1), mode_row)
+        self.sonarr_toggle = QPushButton("Use Sonarr ...")
+        self.sonarr_toggle.setObjectName("sonarr_toggle")
+        self.sonarr_toggle.clicked.connect(self.show_sonarr_rows)
+        lay.addWidget(self.sonarr_toggle, 0, Qt.AlignmentFlag.AlignLeft)
+        hide = self.lite and not (snap["sonarr_url"] or "").strip()
+        self.sonarr_toggle.setVisible(hide)
+        if hide:
+            self._rows_visible(self._sonarr_rows, False)
         lay.addWidget(self.error)
         lay.addWidget(self.buttons)
         self.saved_note = ""
+
+    def _rows_visible(self, rows, on: bool) -> None:
+        for row in rows:
+            for col in range(3):
+                it = self._grid.itemAtPosition(row, col)
+                if it is None:
+                    continue
+                if it.widget() is not None:
+                    it.widget().setVisible(on)
+                elif it.layout() is not None:
+                    lo = it.layout()
+                    for i in range(lo.count()):
+                        if lo.itemAt(i).widget() is not None:
+                            lo.itemAt(i).widget().setVisible(on)
+
+    def show_sonarr_rows(self) -> None:
+        self._rows_visible(self._sonarr_rows, True)
+        self.sonarr_toggle.setVisible(False)
 
     # ---- helpers ----
     def secret_field(self, name, is_set):

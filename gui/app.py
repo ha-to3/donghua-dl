@@ -18,10 +18,11 @@ from gui import tree as tr
 from gui.dlqueue import FAILED, OK, SKIPPED, QueueProgress
 from gui.tree import T
 from gui import settings_dialog as sd
-from donghua import netmode, subspref
+from donghua import netsettings, subspref
 from donghua.settings import NO_SHOWS_MESSAGE
 
 TITLE = "Donghua DL"
+LITE_TITLE = "donghua-dl"
 COLUMNS = ("", "Show", "S/E", "Source", "Mirror", "Quality", "Status")   # PlanModel columns (data model, not shown)
 STATUS_COL = 6
 SOURCE_LABELS = {"animexin": "animexin", "animekhor": "animekhor", "lmanime": "lmanime", "animekill": "animekill",
@@ -182,6 +183,23 @@ class ImportThread(QThread):
         try:
             self.finished_ok.emit(self.engine.import_staged(self.items, self.progress.emit))
         except Exception as exc:     # noqa: BLE001 - engine/Sonarr messages never contain the key
+            self.failed.emit(str(exc) or type(exc).__name__)
+
+
+class ToolsThread(QThread):
+    """Lite build: download / update the tools (engine.update_tools) off the UI thread, one progress line per step."""
+    progress = pyqtSignal(str)
+    finished_ok = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, engine):
+        super().__init__()
+        self.engine = engine
+
+    def run(self):
+        try:
+            self.finished_ok.emit(self.engine.update_tools(progress=self.progress.emit)["ejs"])
+        except Exception as exc:     # noqa: BLE001 - ToolError texts are plain words
             self.failed.emit(str(exc) or type(exc).__name__)
 
 
@@ -383,7 +401,8 @@ class MainWindow(QWidget):
     def __init__(self, engine):
         super().__init__()
         self.engine = engine
-        self.setWindowTitle(TITLE)
+        self.lite = bool(getattr(engine, "lite", False))     # the Docker-free lite build: no VPN anywhere, Get tools
+        self.setWindowTitle(LITE_TITLE if self.lite else TITLE)
         self.resize(980, 620)
         self.busy = False
         self.can_stage = True
@@ -392,6 +411,7 @@ class MainWindow(QWidget):
         self._queue = None
         self._close_when_done = False
         self._scan_thread = None             # v7.16: the running ScanThread (cancel / Rescan fresh)
+        self._tools_thread = None            # lite build: the running ToolsThread
         self._popups = []
         self.bridge = Bridge()
         engine.on_vpn = self.bridge.vpn_state.emit
@@ -407,6 +427,9 @@ class MainWindow(QWidget):
         self._build()
         self.apply_sources()
         self.refresh()
+        if self.lite:
+            self.refresh_tools()
+            return
         self.on_vpn_state(engine.provider, False, None)
         self.vpn_timer = QTimer(self)
         self.vpn_timer.timeout.connect(self.poll_vpn)
@@ -428,13 +451,21 @@ class MainWindow(QWidget):
         self.settings_action.triggered.connect(self.open_settings)
         root.setMenuBar(bar)
         # v7.23: vpn = none -> a permanent banner (never hidden while the setting is none; themed in _restyle)
-        self.banner = QLabel(netmode.BANNER_TEXT)
+        self.banner = QLabel(netsettings.BANNER_TEXT)
         self.banner.setObjectName("direct_banner")
         self.banner.setWordWrap(True)
         self.banner.setMargin(6)
         self.banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.banner.setHidden(getattr(self.engine, "vpn_mode", "gluetun") != "none")
-        root.addWidget(self.banner)
+        self.banner.setHidden(self.lite or getattr(self.engine, "vpn_mode", "gluetun") != "none")
+        if not self.lite:                  # lite build: no VPN, so no banner (the label stays a hidden, unused widget)
+            root.addWidget(self.banner)
+        else:                              # lite build: what is missing (tools) instead
+            self.tools_banner = QLabel("")
+            self.tools_banner.setObjectName("tools_banner")
+            self.tools_banner.setWordWrap(True)
+            self.tools_banner.setMargin(6)
+            self.tools_banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            root.addWidget(self.tools_banner)
         top = QHBoxLayout()
         self.show_title = QLabel("Show:")
         self.show_name = QLabel("")
@@ -494,9 +525,16 @@ class MainWindow(QWidget):
         self.parallel_spin.valueChanged.connect(self.on_parallel_changed)
         top.addWidget(self.parallel_spin)
         top.addWidget(self.import_btn)
+        if self.lite:                                  # Import only exists once a Sonarr URL is configured (refresh)
+            self.import_btn.setVisible(False)
+            self.tools_btn = QPushButton("Get tools")
+            self.tools_btn.setObjectName("tools_btn")
+            self.tools_btn.clicked.connect(self.on_tools_clicked)
+            top.addWidget(self.tools_btn)
         self.settings_btn = QPushButton("⚙")          # cogwheel
         self.settings_btn.setObjectName("settings_btn")
-        self.settings_btn.setToolTip("Settings (folders, Sonarr, TMDB)")
+        self.settings_btn.setToolTip("Settings (folders, Sonarr, TMDB)" if not self.lite
+                                     else "Settings (download folder, TMDB, Sonarr)")
         self.settings_btn.setFixedWidth(34)
         self.settings_btn.clicked.connect(self.open_settings)
         top.addWidget(self.settings_btn)
@@ -580,7 +618,10 @@ class MainWindow(QWidget):
         self.vpn = QLabel("")
         foot.addWidget(self.summary)
         foot.addStretch(1)
-        foot.addWidget(self.vpn)
+        if self.lite:                      # no VPN strip in the lite build
+            self.vpn.hide()
+        else:
+            foot.addWidget(self.vpn)
         root.addLayout(foot)
         self._restyle()
 
@@ -591,6 +632,9 @@ class MainWindow(QWidget):
         self.banner.setStyleSheet(f"color: {T['err']}; background: {T['alt']}; border: 1px solid {T['err']}; "
                                   "border-radius: 4px; font-weight: bold;")
         self.banner.setMinimumHeight(self.banner.fontMetrics().height() + 2 * self.banner.margin() + 6)
+        if hasattr(self, "tools_banner"):
+            self.tools_banner.setStyleSheet(f"color: {T['err']}; background: {T['alt']}; border: 1px solid {T['err']}; "
+                                            "border-radius: 4px; font-weight: bold;")
         if hasattr(self, "progress_box"):
             self.progress_box.restyle()
 
@@ -604,7 +648,8 @@ class MainWindow(QWidget):
         self._restyle()
         self.tree.refresh_all()
         self.tree.viewport().update()
-        self.on_vpn_state(self.engine.provider, self.engine.connected, self.engine.leak_ok)
+        if not self.lite:
+            self.on_vpn_state(self.engine.provider, self.engine.connected, self.engine.leak_ok)
 
     # ---- bulk actions (gui.model does the picking; the tree repaints) ----
     def bulk(self, fn, verb):
@@ -781,6 +826,8 @@ class MainWindow(QWidget):
         self.fresh_btn.setVisible(not scanning)
         self.find_btn.setEnabled(not self.busy)
         self.refresh_import_button()
+        if self.lite and hasattr(self, "tools_btn"):
+            self.tools_btn.setEnabled(not self.busy and self._tools_thread is None)
         self.recent_btn.setEnabled(not self.selection_locked())
         for cb in self.boxes.values():
             cb.setEnabled(not self.busy and (self.free_mode() or cb.toolTip() == ""))
@@ -792,6 +839,11 @@ class MainWindow(QWidget):
                                                  + m.footer_text(self.model.items) if self.model.items else ""))
 
     def refresh_import_button(self):
+        if self.lite:                                     # no Sonarr URL = no Import button at all
+            on = self.engine.sonarr_configured()
+            self.import_btn.setVisible(on)
+            if not on:
+                return
         blocker = ""
         if hasattr(self.engine, "import_blocker"):
             blocker = self.engine.import_blocker()
@@ -885,7 +937,43 @@ class MainWindow(QWidget):
             except Exception:      # noqa: BLE001 - cosmetic
                 pass
 
+    # ---- lite build: tools (yt-dlp, ffmpeg, ffprobe, deno) ----
+    def refresh_tools(self):
+        missing = self.engine.tools_missing()
+        self.tools_banner.setText(missing)
+        self.tools_banner.setVisible(bool(missing))
+        self.tools_btn.setText("Get tools" if missing else "Update tools")
+        self.tools_btn.setEnabled(not self.busy and getattr(self, "_tools_thread", None) is None)
+        self.tools_btn.setToolTip("Download yt-dlp, ffmpeg, ffprobe and deno into the tools folder" if missing
+                                  else "Check for newer versions of the tools and download them")
+
+    def on_tools_clicked(self):
+        if self.busy or getattr(self, "_tools_thread", None) is not None:
+            return
+        t = ToolsThread(self.engine)
+        self._tools_thread = t
+        self._track(t)
+        t.progress.connect(self.on_log)
+        t.finished_ok.connect(self.on_tools_done)
+        t.failed.connect(self.on_tools_failed)
+        self.tools_btn.setEnabled(False)
+        self.on_log("Getting tools ...")
+        t.start()
+
+    def on_tools_done(self, ejs):
+        self._tools_thread = None
+        self.refresh_tools()
+        self.on_log(f"Tools are ready ({ejs}).")
+
+    def on_tools_failed(self, msg):
+        self._tools_thread = None
+        self.refresh_tools()
+        self.message.setStyleSheet(f"color: {T['err']};")
+        self.message.setText("Get tools failed: " + msg + " - press the button to try again.")
+
     def on_vpn_state(self, provider, connected, leak_ok):
+        if self.lite:                                                   # no VPN in the lite build: nothing to show
+            return
         if getattr(self.engine, "vpn_mode", "gluetun") == "none":       # v7.23: nothing to connect, nothing to check
             self.vpn.setText(m.vpn_text(provider, connected, leak_ok, mode="none"))
             self.vpn.setStyleSheet(_muted_css())
@@ -1188,7 +1276,8 @@ class FindDialog(QDialog):
         self._searched = tuple(m.SOURCES)
         self._set_mode(self.tmdb_on)
         self.note.setText("Type a title and press Search. TMDB lists the series, then its seasons; the sites are "
-                          "searched through the VPN." if self.tmdb_on else self._no_key_text())
+                          "searched" + ("." if getattr(win.engine, "lite", False) else " through the VPN.")
+                          if self.tmdb_on else self._no_key_text())
 
     # ---- mode / text helpers ----
     @staticmethod

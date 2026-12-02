@@ -36,8 +36,12 @@ def quality_full(height: int | None) -> str:
     return f"WEBDL-{height}p" if height else "WEBDL-1080p"
 
 
-def episode_base(series: str, season: int, episode: int, ep_title: str, height: int = 1080) -> str:
-    """File name without extension: {Series} - S{ss}E{ee} - {Title} {Quality Full}"""
+def episode_base(series: str, season: int, episode: int, ep_title: str, height: int = 1080,
+                 untitled: bool = False) -> str:
+    """File name without extension: {Series} - S{ss}E{ee} - {Title} {Quality Full}
+    untitled=True (lite build): a missing title ('' / 'TBA') gives just {Series} - S{ss}E{ee}; a real title keeps the full form."""
+    if untitled and (not (ep_title or "").strip() or ep_title == "TBA"):
+        return f"{clean(series)} - S{season:02d}E{episode:02d}"
     return f"{clean(series)} - S{season:02d}E{episode:02d} - {clean(ep_title, component=False)} {quality_full(height)}"
 
 

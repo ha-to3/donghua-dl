@@ -9,6 +9,8 @@ history.json
 _backup/
 build/
 dist/
+build-lite/
+dist-lite/
 shows_discovered.ini
 app_settings.json
 .app_settings.*.tmp
@@ -28,3 +30,4 @@ venv/
 *.log
 *.pem
 *.key
+tests/

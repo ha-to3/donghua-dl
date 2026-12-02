@@ -124,14 +124,17 @@ def classify_entries(entries, default_season, season_offset=0, episode_offset=0,
 
 
 def _judge(row: Row, e: Entry, members, series, s, ep, sonarr_eps, done_check, allow_fallback,
-           owned_check=None) -> None:
+           owned_check=None, titles=None, untitled=False) -> None:
     """The checks every downloadable row must pass (winner and alternatives alike): in Sonarr, not staged /
-    in history, English-labeled mirror, a real 1080p stream (unless the fallback is on). Sets status/reason/target."""
+    in history, English-labeled mirror, a real 1080p stream (unless the fallback is on). Sets status/reason/target.
+    titles ({(season, episode): name}, lite: TMDB) names episodes when Sonarr does not; untitled: see naming.episode_base."""
     if sonarr_eps is not None:
         if (s, ep) not in sonarr_eps:
             row.status, row.reason = "unmatched", "no such episode in Sonarr"
             return
         row.ep_title = sonarr_eps[(s, ep)]
+    elif titles and titles.get((s, ep)):
+        row.ep_title = titles[(s, ep)]
     if any(done_check(series, s, ep, m.id) for m in members):
         row.status = "staged"
     elif owned_check is not None and owned_check(series, s, ep, e.id):
@@ -147,7 +150,8 @@ def _judge(row: Row, e: Entry, members, series, s, ep, sonarr_eps, done_check, a
             row.status = "no-1080p"
             row.reason = (e.probe_error if e.source != "youtube" and e.probe_error
                           else f"max height {e.max_height}" + (f" ({e.probe_error})" if e.probe_error else ""))
-    row.target = f"{naming.season_dir(series, s)}/{naming.episode_base(series, s, ep, row.ep_title, row.height)}"
+    row.target = (f"{naming.season_dir(series, s)}/"
+                  f"{naming.episode_base(series, s, ep, row.ep_title, row.height, untitled=untitled)}")
 
 
 def _mirror_rows(row: Row, s, ep, series) -> list[Row]:
@@ -173,8 +177,11 @@ def build_plan(entries, *, series: str, default_season: int, season_offset=0, ep
                min_min=8, max_min=35, sonarr_eps: dict | None = None,
                done_check: Callable[[str, int, int, str], bool] = lambda *a: False,
                allow_fallback=False, alternatives=False, target_season=None, ignored=None,
-               owned_check=None, site_max_min=SITE_MAX_MINUTES) -> list[Row]:
+               owned_check=None, site_max_min=SITE_MAX_MINUTES, titles: dict | None = None,
+               untitled: bool = False) -> list[Row]:
     """sonarr_eps: {(season, episode): title}, or None when Sonarr is unavailable (titles become 'TBA').
+    Lite build: titles = {(season, episode): name} from TMDB (used when Sonarr gives none); untitled=True names an
+    episode without a known title `Show - S01E12` instead of using 'TBA' (default False = the Docker build's naming).
     done_check(series, season, episode, video_id) -> True if already in history or staging.
     alternatives (GUI): the non-winning entries / mirrors of an episode are judged with the same checks as the
     winner instead of becoming 'dup-skipped'; the passing ones are 'new' rows with alt=True. The winner row
@@ -198,7 +205,8 @@ def build_plan(entries, *, series: str, default_season: int, season_offset=0, ep
         judged = []
         for n, cand in enumerate(members):
             jr = Row(cand, "new", s, ep, series=series, ep_title="TBA", alt=n > 0)
-            _judge(jr, cand, members, series, s, ep, sonarr_eps, done_check, allow_fallback, owned_check)
+            _judge(jr, cand, members, series, s, ep, sonarr_eps, done_check, allow_fallback, owned_check,
+                   titles, untitled)
             judged.append(jr)
         pick = next((n for n, jr in enumerate(judged) if jr.status == "new"), 0)
         win, row = members[pick], judged[pick]
@@ -234,7 +242,8 @@ def build_plan(entries, *, series: str, default_season: int, season_offset=0, ep
             rows += alt_rows[:pick] + [row] + alt_rows[pick:]
     rows += held_rows(held, groups, rows, series=series, sonarr_eps=sonarr_eps, done_check=done_check,
                       allow_fallback=allow_fallback, alternatives=alternatives, target_season=target_season,
-                      ignored=ignored, owned_check=owned_check, min_min=min_min, site_max_min=site_max_min)
+                      ignored=ignored, owned_check=owned_check, min_min=min_min, site_max_min=site_max_min,
+                      titles=titles, untitled=untitled)
     rows.sort(key=lambda r: (r.season if r.season is not None else 99,
                              r.episode if r.episode is not None else 999, r.entry.index))
     return rows
@@ -245,7 +254,8 @@ FAIL_STATUSES = ("no-info", "no-1080p", "non-english")
 
 
 def held_rows(held, groups, planned, *, series, sonarr_eps, done_check, allow_fallback, alternatives,
-              target_season, ignored, owned_check, min_min=8, site_max_min=SITE_MAX_MINUTES) -> list[Row]:
+              target_season, ignored, owned_check, min_min=8, site_max_min=SITE_MAX_MINUTES,
+              titles=None, untitled=False) -> list[Row]:
     """v7.18: rows for the duration-rejected single-episode site posts (held: {(s, e): [(Entry, reason)]}).
     Each post gets the same checks as any episode row (_judge). A post that passes them gets status HELD
     ('duration'): listed with its reason ('too long: 35.3 min > 35'), never picked by default, tickable in the GUI.
@@ -266,7 +276,8 @@ def held_rows(held, groups, planned, *, series, sonarr_eps, done_check, allow_fa
         members = list(groups.get((s, ep), ())) + [e for e, _ in posts]
         for e, why in posts:
             row = Row(e, "new", s, ep, series=series, ep_title="TBA")
-            _judge(row, e, members, series, s, ep, sonarr_eps, done_check, allow_fallback, owned_check)
+            _judge(row, e, members, series, s, ep, sonarr_eps, done_check, allow_fallback, owned_check,
+                   titles, untitled)
             if row.status in OWNED_STATUSES:
                 out.append(row)
                 break                                 # one locked row per owned episode

@@ -20,14 +20,47 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import shutil
 import sys
 import time
 import urllib.request
 
 IP_SERVICES = ("https://api.ipify.org", "https://ipv4.icanhazip.com", "https://v4.ident.me")
-COOKIES_SRC = "/cookies.txt"
-COOKIES = "/tmp/cookies.txt"
+
+
+def lite() -> bool:
+    """DONGHUA_LITE=1: the lite build runs this module as a plain local process (no container, no VPN)."""
+    return os.environ.get("DONGHUA_LITE") == "1"
+
+
+# Folders. The container uses /work, /staging, /subcheck (the defaults); the lite build points these at its own
+# folders. Paths that run.py / the GUI engine write into job files and argv start with /work/ or /staging/ and are
+# mapped here by map_path (with the defaults it returns its argument unchanged).
+def work_dir() -> str:
+    return os.environ.get("DONGHUA_WORK") or "/work"
+
+
+def staging_dir() -> str:
+    return os.environ.get("DONGHUA_STAGING") or "/staging"
+
+
+def subcheck_dir() -> str:
+    return os.environ.get("DONGHUA_SUBCHECK") or "/subcheck"
+
+
+def map_path(p):
+    """'/work/x.json' -> <DONGHUA_WORK>/x.json, '/staging/a/b' -> <DONGHUA_STAGING>/a/b; any other value unchanged."""
+    if not isinstance(p, str):
+        return p
+    for prefix, base in (("/work", work_dir()), ("/staging", staging_dir())):
+        if (p == prefix or p.startswith(prefix + "/")) and base != prefix:
+            return base.rstrip("/\\") + p[len(prefix):]
+    return p
+
+
+COOKIES_SRC = os.environ.get("DONGHUA_COOKIES") or "/cookies.txt"
+COOKIES = os.path.join(work_dir(), f"cookies-{os.getpid()}.txt") if lite() else "/tmp/cookies.txt"
 
 
 def public_ip(timeout=10.0):
@@ -49,6 +82,9 @@ def vpn_mode() -> str:
 
 
 def leak_guard() -> int:
+    if lite():
+        print("[vpn-check] SKIPPED: standalone build, direct connection", flush=True)
+        return 0
     if vpn_mode() == "none":
         print("[vpn-check] SKIPPED: vpn = none, direct connection (no leak check).", flush=True)
         return 0
@@ -68,12 +104,15 @@ def leak_guard() -> int:
     return 0
 
 
-WORK_TMP = os.environ.get("DONGHUA_WORK_TMP", "/work/tmp")   # per-job download folders (tests point it elsewhere)
+WORK_TMP = os.environ.get("DONGHUA_WORK_TMP") or map_path("/work/tmp")   # per-job download folders (tests point it elsewhere)
 
 
 def ydl_opts(**extra):
     o = {"quiet": True, "no_warnings": True, "noprogress": True, "ignoreerrors": False,
          "extractor_args": {"youtube": {}}}
+    deno = os.environ.get("DONGHUA_DENO", "").strip()
+    if deno:                                   # lite build: the downloaded deno runs yt-dlp's JS challenges
+        o["js_runtimes"] = {"deno": {"path": deno}}
     if os.path.isfile(COOKIES_SRC) and os.path.getsize(COOKIES_SRC) > 0:
         shutil.copyfile(COOKIES_SRC, COOKIES)  # yt-dlp rewrites the jar; keep the mount read-only
         o["cookiefile"] = COOKIES
@@ -85,19 +124,38 @@ def move_no_replace(src, dst):
     """Move SRC to DST, refusing (FileExistsError) if DST exists. The refusal happens inside one OS call, so two
     writers racing for the same name cannot both win (a bare exists()-then-move check leaves a window).
     Same volume: os.link + unlink (atomic, DST is never half-written). Other volume / no hardlinks (bind mounts):
-    open(DST, 'xb') = O_CREAT|O_EXCL, then copy; a failed copy removes the partial DST."""
+    the bytes are copied to '<DST>.<token>.part' next to DST and fsynced, then os.link makes it appear as DST in
+    one step (refuses if DST exists) and the .part is removed. A hard kill mid-copy leaves only a '.part' file;
+    nothing treats that as an episode (not a video/sidecar extension, importer.TEMP_EXT skips it).
+    Filesystems without hardlinks: os.rename (Windows refuses an existing DST; POSIX has a tiny exists() window)."""
     try:
         os.link(src, dst)
     except FileExistsError:
         raise
     except OSError:
-        with open(src, "rb") as fi, open(dst, "xb") as fo:      # 'x' raises FileExistsError atomically
-            try:
+        if os.path.exists(dst):
+            raise FileExistsError(f"already exists: {dst}")
+        part = f"{dst}.{secrets.token_hex(4)}.part"
+        try:
+            with open(src, "rb") as fi, open(part, "xb") as fo:
                 shutil.copyfileobj(fi, fo, 1024 * 1024)
-            except BaseException:
-                fo.close()
-                os.unlink(dst)
+                fo.flush()
+                os.fsync(fo.fileno())
+            try:
+                os.link(part, dst)                  # raises FileExistsError instead of replacing
+            except FileExistsError:
                 raise
+            except OSError:                         # no hardlinks here
+                if os.path.exists(dst):
+                    raise FileExistsError(f"already exists: {dst}")
+                os.rename(part, dst)
+                part = ""
+        finally:
+            if part:
+                try:
+                    os.unlink(part)
+                except OSError:
+                    pass
         os.unlink(src)
         return
     os.unlink(src)
@@ -107,7 +165,7 @@ def cmd_fetch(url, out, max_requests="40", cache="1"):
     """Polite cached GET of one page (recon/fixtures, GUI "Find show" search). Writes the HTML to OUT.
     cache="0": ask the site again (a search result must be fresh); the answer still lands in the cache."""
     from donghua.sources.fetch import Fetcher
-    html = Fetcher("/work/htmlcache", max_requests=int(max_requests)).get(url, use_cache=cache != "0")
+    html = Fetcher(map_path("/work/htmlcache"), max_requests=int(max_requests)).get(url, use_cache=cache != "0")
     open(out, "w", encoding="utf-8").write(html)
     print(f"[fetch] {len(html)} bytes", flush=True)
     return 0
@@ -217,7 +275,7 @@ def cmd_site_series(kind, url, out, max_requests="5", delay="1.5"):
     from dataclasses import asdict
     from donghua.sources.fetch import Fetcher, SourceBlocked
     mod = _site(kind)
-    f = Fetcher("/work/htmlcache", min_gap=float(delay), max_requests=int(max_requests))
+    f = Fetcher(map_path("/work/htmlcache"), min_gap=float(delay), max_requests=int(max_requests), site=kind)
     posts, heading, seen, blocked = [], "", set(), ""
     try:
         while url and url not in seen and len(seen) < 5:   # follow rel=next pagination (none seen so far)
@@ -240,7 +298,7 @@ def cmd_site_search(kind, title, out, max_requests="6", delay="1.5"):
     from dataclasses import asdict
     from donghua.sources.fetch import Fetcher, FetchError, SourceBlocked
     mod = _site(kind)
-    f = Fetcher("/work/htmlcache", min_gap=float(delay), max_requests=int(max_requests))
+    f = Fetcher(map_path("/work/htmlcache"), min_gap=float(delay), max_requests=int(max_requests), site=kind)
     res = {"hits": [], "short_dramas": [], "requests": 0, "error": ""}
     try:
         r = mod.find(title, f.get)
@@ -261,7 +319,7 @@ def cmd_site_pages(kind, inp, out):
     from donghua.sources.fetch import Fetcher, FetchError, SourceBlocked
     mod = _site(kind)
     spec = json.load(open(inp, encoding="utf-8"))
-    f = Fetcher("/work/htmlcache", min_gap=spec.get("delay", 1.5), max_requests=spec.get("max", 40))
+    f = Fetcher(map_path("/work/htmlcache"), min_gap=spec.get("delay", 1.5), max_requests=spec.get("max", 40), site=kind)
     res = {}
     for n, u in enumerate(spec["urls"], 1):
         try:
@@ -346,8 +404,23 @@ def cmd_site_probe(inp, out):
     return 0
 
 
+def dest_inside_staging(dest_dir) -> bool:
+    """True when DEST_DIR (already map_path'd) resolves to the staging root or a folder below it.
+    '..' and symlinks are resolved first, so neither can climb out."""
+    if not isinstance(dest_dir, str) or not dest_dir:
+        return False
+    root = os.path.realpath(staging_dir())
+    path = os.path.realpath(dest_dir)
+    try:
+        return os.path.commonpath([os.path.normcase(root), os.path.normcase(path)]) == os.path.normcase(root)
+    except ValueError:                 # other drive
+        return False
+
+
 def cmd_download(jobs_path, out):
     """jobs: [{id, height, fallback, subs, dest_dir, base, url?, referer?, rule?, soft_only?}]; dest_dir is an absolute /staging path.
+    A dest_dir that does not resolve to inside the staging root (absolute elsewhere, '..' escapes) refuses that job
+    before anything is downloaded or written.
     After download: ffprobe must pass the quality rule (else file deleted, no1080), then the subtitle check
     (v7.19 soft_only: no English soft track -> file deleted, nosoftsubs)."""
     import yt_dlp
@@ -355,6 +428,13 @@ def cmd_download(jobs_path, out):
     jobs = json.load(open(jobs_path, encoding="utf-8"))
     results = []
     for j in jobs:
+        if not dest_inside_staging(map_path(j.get("dest_dir"))):
+            r = {"id": j["id"], "ok": False, "path": "", "subs": "", "size": "", "subcheck": "",
+                 "error": f"refused: dest_dir {str(j.get('dest_dir'))[:200]!r} is not inside the staging folder"}
+            results.append(r)
+            json.dump(results, open(out, "w"))
+            print(f"[download] {j['id']}: FAIL {r['error']}", flush=True)
+            continue
         tmp = os.path.join(WORK_TMP, "".join(c if c.isalnum() or c in "-_" else "_" for c in j["id"]))
         shutil.rmtree(tmp, ignore_errors=True)
         os.makedirs(tmp)
@@ -402,8 +482,9 @@ def cmd_download(jobs_path, out):
             if not j.get("fallback") and not quality.passes(w, got, rl):
                 r["no1080"] = True
                 raise RuntimeError(f"no-1080p: ffprobe says {w}x{got}, rule {rl} not met; file deleted")
-            os.makedirs(j["dest_dir"], exist_ok=True)
-            final = os.path.join(j["dest_dir"], j["base"] + ".mkv")
+            dest_dir = map_path(j["dest_dir"])
+            os.makedirs(dest_dir, exist_ok=True)
+            final = os.path.join(dest_dir, j["base"] + ".mkv")
             if os.path.exists(final):  # never overwrite a staged file
                 raise FileExistsError(f"already exists: {final}")
             # subtitle language check: soft English track -> .en.srt, otherwise a contact image of burned-in text
@@ -419,13 +500,13 @@ def cmd_download(jobs_path, out):
                 r["nosoftsubs"] = True
                 raise RuntimeError(f"{rej}: final verdict {r['subs']} (Soft only); file deleted")
             if not srt:
-                sc = f"/subcheck/{j['base']}.subcheck.jpg"
+                sc = f"{subcheck_dir()}/{j['base']}.subcheck.jpg"
                 if make_subcheck(vpath, sc):
                     r["subcheck"] = sc
             move_no_replace(vpath, final)    # atomic: refuses if a racing writer created FINAL meanwhile
             r.update(ok=True, path=final)
             if srt:
-                sub = os.path.join(j["dest_dir"], j["base"] + ".en.srt")
+                sub = os.path.join(dest_dir, j["base"] + ".en.srt")
                 try:
                     move_no_replace(os.path.join(tmp, srt), sub)
                 except FileExistsError:
@@ -453,7 +534,7 @@ def main(argv):
     rc = leak_guard()
     if rc:
         return rc
-    cmd, args = argv[0], argv[1:]
+    cmd, args = argv[0], [map_path(a) for a in argv[1:]]
     fn = {"series": cmd_site_series, "pages": cmd_site_pages, "site-probe": cmd_site_probe,
           "site-search": cmd_site_search,
           "fetch": cmd_fetch, "flat": cmd_flat, "probe": cmd_probe, "download": cmd_download}.get(cmd)
