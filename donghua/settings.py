@@ -30,11 +30,21 @@ class Source:
     mirrors: tuple = ()         # per-show mirror priority override (empty = general mirror_priority)
     search: str = ""            # youtube without a playlist: search title (playlist_url is then empty)
     tmdb_id: int = 0            # v7.7: Find show saved the TMDB series id (0 = none); display names only
+    # per-page seasons: a section with any `<site>_season` key covers every season its pages reach (per_page=True on
+    # each of its sources). page_season: int (0 = specials) | "absolute" for a site page, None for the old form and
+    # for youtube. page: 1 for the plain keys, n for `<site>_url_<n>` (a 2nd/3rd page of the same site).
+    per_page: bool = False
+    page_season: object = None
+    page: int = 1
+    season_starts: dict = field(default_factory=dict)   # absolute page: `<site>_season_starts` {season: episode}
 
     @property
     def yt_target(self) -> str:
-        """What the worker's `flat` reads: the playlist URL, or a yt-dlp search for `<title> season <n>`."""
-        return self.playlist_url or (f"ytsearch{YT_SEARCH_N}:{self.search} season {self.season}" if self.search else "")
+        """What the worker's `flat` reads: the playlist URL, or a yt-dlp search for `<title> season <n>` (a per-page
+        show: `<title>` only, the titles name their season)."""
+        if self.playlist_url or not self.search:
+            return self.playlist_url
+        return f"ytsearch{YT_SEARCH_N}:{self.search}" + ("" if self.per_page else f" season {self.season}")
 
 
 @dataclass
@@ -224,6 +234,9 @@ def load(path: str, discovered: str | None = None) -> Settings:
         kinds = _split(raw)
         if not kinds or any(k not in KINDS for k in kinds) or len(set(kinds)) != len(kinds):
             raise ValueError(f"[{sec}] source must be a list of {KINDS}, got {raw!r}")
+        if is_per_page(c):
+            s.sources += per_page_sources(c, sec, kinds)
+            continue
         for n, kind in enumerate(kinds):
             search = ""
             if kind == "youtube":
@@ -244,6 +257,55 @@ def load(path: str, discovered: str | None = None) -> Settings:
                 mirrors=_split(c.get("mirrors", "")), search=search,
                 tmdb_id=parse_offset(c.get("tmdb_id"), 0, f"[{sec}] tmdb_id")))
     return s
+
+
+_PAGE_KEY = re.compile(r"^(" + "|".join(SITE_KINDS) + r")_(?:season|url)(?:_(\d+))?$")
+
+
+def is_per_page(c) -> bool:
+    """A section with any `<site>_season` / `<site>_season_<n>` key is the per-page form (one section per show)."""
+    return any((m := _PAGE_KEY.match(k)) and "_season" in k for k in c)
+
+
+def per_page_sources(c, sec: str, kinds) -> list:
+    """The Sources of a per-page section: one per ticked page. Page 1 of a site uses the plain keys
+    (`<site>_url`, `<site>_season`, `<site>_episode_offset`); page n >= 2 the `_<n>` keys. A page without a season
+    key gets the season detected from its URL. No default_season / season_offset: each page has its own season."""
+    from . import seasons
+    out = []
+    name, series = sec.split(":", 1)[1], c["series"]
+    tmdb_id = parse_offset(c.get("tmdb_id"), 0, f"[{sec}] tmdb_id")
+    mirrors = _split(c.get("mirrors", ""))
+    base_off = parse_offset(c.get("episode_offset"), 0, f"[{sec}] episode_offset")
+    for order, kind in enumerate(kinds):
+        if kind == "youtube":
+            url = c.get("youtube_url", "") or c.get("playlist_url", "")
+            search = "" if url else " ".join(c.get("youtube_search", "").split())
+            if not url and not search:
+                raise ValueError(f"[{sec}] source 'youtube' needs youtube_url (or playlist_url / youtube_search)")
+            out.append(Source(name=name, playlist_url=url, series=series, kind=kind, order=order, mirrors=mirrors,
+                              search=search, tmdb_id=tmdb_id, per_page=True))
+            continue
+        pages = sorted({int(m.group(2)) for k in c if (m := _PAGE_KEY.match(k)) and m.group(1) == kind and m.group(2)})
+        for page in [1] + [p for p in pages if p >= 2]:
+            sfx = "" if page == 1 else f"_{page}"
+            url = c.get(f"{kind}_url{sfx}", "") or (c.get("series_url", "") if kind == "animekhor" and page == 1 else "")
+            if not url:
+                if page == 1:
+                    raise ValueError(f"[{sec}] source '{kind}' needs {kind}_url")
+                continue
+            raw = c.get(f"{kind}_season{sfx}")
+            try:
+                sea = seasons.parse_page_season(raw) if raw not in (None, "") else seasons.detect_page_season("", url)
+            except ValueError as exc:
+                raise ValueError(f"[{sec}] {kind}_season{sfx} {exc}") from None
+            off = parse_offset(c.get(f"{kind}_episode_offset{sfx}"), base_off, f"[{sec}] {kind}_episode_offset{sfx}")
+            key = f"{kind}_season_starts{sfx}"
+            starts = seasons.parse_season_starts(c.get(key), lambda m, k=key: log.warning("[%s] %s: %s", sec, k, m))
+            out.append(Source(name=name, playlist_url=url, series=series, season=sea if isinstance(sea, int) and sea else 1,
+                              episode_offset=off, kind=kind, order=order, mirrors=mirrors, tmdb_id=tmdb_id,
+                              per_page=True, page_season=sea, page=page, season_starts=starts))
+    return out
 
 
 NO_SHOWS_MESSAGE = "No shows configured - use Find show or add a [source:...] block to settings.ini."
@@ -272,6 +334,9 @@ def add_sources(s: Settings, section: str, specs) -> list:
         offset = parse_offset(off, b.episode_offset, "--add-source: episode offset")
         src = Source(name=b.name, playlist_url=url, series=b.series, season=b.season, season_offset=b.season_offset,
                      episode_offset=offset, kind=kind, order=max(x.order for x in base + added) + 1, mirrors=b.mirrors)
+        if b.per_page:                        # a per-page show: the new page's season comes from its URL
+            from .seasons import detect_page_season
+            src.per_page, src.page_season, src.tmdb_id = True, detect_page_season("", url), b.tmdb_id
         added.append(src)
     last = max(i for i, x in enumerate(s.sources) if x.name == base[0].name)
     s.sources[last + 1:last + 1] = added

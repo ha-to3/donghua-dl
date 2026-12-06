@@ -77,14 +77,24 @@ def tmdb_titles(cache_dir: str, src) -> dict:
     """{(season, episode): name} from the cached TMDB season of this source (cache/tmdb/<id>.json, written by the
     Find show step) - {} when there is none. No credentials are involved."""
     from donghua import tmdb
-    if not getattr(src, "tmdb_id", 0):
+    ser = tmdb_cached_series(cache_dir, getattr(src, "tmdb_id", 0))
+    if ser is None:
         return {}
-    try:
-        with open(os.path.join(cache_dir, "tmdb", f"{src.tmdb_id}.json"), encoding="utf-8") as f:
-            ser = tmdb.series_from_json(json.load(f))
-    except (OSError, ValueError, KeyError, TypeError):
-        return {}
+    if getattr(src, "per_page", False):           # a per-page show: every season it reaches
+        return {(s.number, n): t for s in ser.seasons for n, t in s.names.items()}
     return {(src.season, n): t for n, t in tmdb.episode_names(ser, src.season).items()}
+
+
+def tmdb_cached_series(cache_dir: str, tmdb_id):
+    """The TMDB series Find show cached as cache/tmdb/<id>.json (tmdb.Series), None when there is none."""
+    from donghua import tmdb
+    if not tmdb_id:
+        return None
+    try:
+        with open(os.path.join(cache_dir, "tmdb", f"{int(tmdb_id)}.json"), encoding="utf-8") as f:
+            return tmdb.series_from_json(json.load(f))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def jload(name):
@@ -120,9 +130,11 @@ def make_checks(hist, staging, claimed):
     return done, skip
 
 
-def sonarr_owned(sonarr, series_id, say_fn=None) -> set:
+def sonarr_owned(sonarr, series_id, say_fn=None, rows_out=None) -> set:
     """v7.16: {(season, episode)} that already have a file in Sonarr (GET /api/v3/episode via the existing client,
-    hasFile). Sonarr down / not configured -> empty set and one log line; never raises."""
+    hasFile). Sonarr down / not configured -> empty set and one log line; never raises.
+    rows_out (a list, per-page seasons): receives the same episode rows (absolute numbers, season counts) - no
+    extra request."""
     if sonarr is None or series_id is None:
         return set()
     try:
@@ -130,6 +142,8 @@ def sonarr_owned(sonarr, series_id, say_fn=None) -> set:
     except Exception as exc:      # noqa: BLE001 - SonarrError or anything odd: the scan goes on, staged-only skip
         (say_fn or say)(f"NOTE: Sonarr episode files unavailable ({type(exc).__name__}): skipping staged episodes only.")
         return set()
+    if rows_out is not None and isinstance(rows, list):
+        rows_out.extend(rows)
     return {(int(r["seasonNumber"]), int(r["episodeNumber"])) for r in rows or ()
             if isinstance(r, dict) and r.get("hasFile") and r.get("seasonNumber") is not None
             and r.get("episodeNumber") is not None}
@@ -236,17 +250,18 @@ def print_plan(rows, src_name):
             f"{r.source_mirror:<20} {subs:<19} {r.status:<12} {what[:110]}")
 
 
-def probe_ids(entries, src, cfg, series_title, skip, only, wanted=None, season=None, later=None):
+def probe_ids(entries, src, cfg, series_title, skip, only, wanted=None, season=None, later=None, mapper=None):
     """Entry ids worth a page fetch / probe, filtered BEFORE any request: single wanted episodes (number +
     offsets >= 1, in `season` when given, in Sonarr's `wanted` {(s, e): title} when known) whose S/E is not
-    done/claimed, restricted by --only; not-yet-covered episodes first (see planner.ids_to_probe)."""
+    done/claimed, restricted by --only; not-yet-covered episodes first (see planner.ids_to_probe).
+    mapper (per-page seasons): every check runs on the page's mapped (season, episode)."""
     args = (entries, src.season, src.season_offset, src.episode_offset, cfg.min_minutes, cfg.max_minutes)
     site_cap = site_max_minutes(cfg)
     ids = planner.ids_to_probe(*args, skip, series_title, wanted=wanted, season=season, later=later,
-                               site_max_min=site_cap)
+                               site_max_min=site_cap, mapper=mapper)
     if only:
         held = {}
-        _, groups = planner.classify_entries(*args, site_max_min=site_cap, held=held)
+        _, groups = planner.classify_entries(*args, site_max_min=site_cap, held=held, mapper=mapper)
         for k, posts in held.items():                 # v7.18: a held (too long / short) post can be --only'd too
             groups.setdefault(k, []).extend(e for e, _ in posts)
         wanted_ids = {m.id for (s, e), ms in groups.items() if f"S{s:02d}E{e:02d}" in only for m in ms}
@@ -301,7 +316,8 @@ def mirror_alts(res, info, extra=(), order=()):
     probed; order: mirror keys in page order (rows follow it). Mirrors labeled another language are not listed.
     -> [alt dict] (see planner.Entry.alts): reason = short row text, tip = the full text for the tooltip.
     Only English-labeled mirrors that passed can be `new`; an ambiguous-label mirror is probed (its quality is
-    shown) but is always locked."""
+    shown); it carries `ambiguous: True` and, when it passed 1080p with a stream URL, the user may tick it (GUI
+    confirm) to download anyway. One without a URL (`extra`) is never tickable. Another-language mirrors stay locked."""
     out = []
     for key, v in (res.get("tried") or {}).items():
         if key == res.get("mirror"):
@@ -314,10 +330,17 @@ def mirror_alts(res, info, extra=(), order=()):
              "subs": "soft-en" if v.get("subs_en") else "hardsub-unverified", "tip": ""}
         if lang != "en":
             q = quality_summary(sizes, v.get("pass"))
-            lock = f"locked: ambiguous subs ({label_word(label)} label)"
-            a.update(status="non-english", reason=f"{q} - {lock}" if q else lock,
-                     tip=f"{name}: ambiguous mirror label '{label}' - never staged"
-                         + (f"; probe error: {v['error']}" if "error" in v else ""))
+            amb = lang in ("all", "unknown")
+            tickable = amb and bool(v.get("pass") and v.get("url")) and "error" not in v
+            if tickable:                              # GUI: tick (with a confirm) to download anyway
+                lock = f"unverified subs ({label_word(label)}) - tick to download anyway"
+                tip = f"{name}: mirror label '{label}' does not say English; tick to download anyway (the subs may be another language or missing)"
+            else:
+                lock = f"locked: ambiguous subs ({label_word(label)} label)"
+                tip = (f"{name}: ambiguous mirror label '{label}' - not downloadable (no 1080p stream)" if amb
+                       else f"{name}: mirror label '{label}' is another language - never staged")
+            a.update(status="non-english", reason=f"{q} - {lock}" if q else lock, ambiguous=amb,
+                     tip=tip + (f"; probe error: {v['error']}" if "error" in v else ""))
         elif "error" in v:
             a.update(status="no-info", reason=f"skipped: error: {short_error(v['error'])}", tip=f"{name}: error: {v['error']}")
         elif v.get("pass") and v.get("url"):
@@ -332,7 +355,8 @@ def mirror_alts(res, info, extra=(), order=()):
         out.append({"mirror": key.split("#")[0], "mirror_disp": key_text(key) if "#" in key else "", "mirror_url": "",
                     "mirror_label": label, "has_1080": False, "duration": None, "max_height": None, "subs": "",
                     "status": "non-english", "reason": f"locked: ambiguous subs ({label_word(label)} label)",
-                    "tip": f"{key_text(key)}: {why} '{label}' - never staged"})
+                    "ambiguous": lang in ("all", "unknown"),     # no stream URL: never tickable, never staged
+                    "tip": f"{key_text(key)}: {why} '{label}' - not probed, no stream URL, not downloadable"})
     if order:                                         # rows follow the page's mirror order
         pos = {k: n for n, k in enumerate(order)}
         out.sort(key=lambda a: pos.get((a["mirror_disp"] or a["mirror"]).replace(" #", "#"), len(pos)))
@@ -351,8 +375,199 @@ def source_budget(cfg, kind) -> int:
 
 
 def target_season(src):
-    """The one season a site series page serves (build_plan target_season); None for YouTube (titles say it)."""
+    """The one season a site series page serves (build_plan target_season); None for YouTube (titles say it) and
+    for a per-page show (every page maps its own posts, see page_mapper)."""
+    if getattr(src, "per_page", False):
+        return None
     return src.season + src.season_offset if src.kind in settings_mod.SITE_KINDS else None
+
+
+# ---- per-page seasons (shared by run.py, lite/cli.py and the GUI engine) ----------------------------------------
+TMDB_FALLBACK_NOTE = "{kind}: absolute numbers mapped by TMDB season counts (Sonarr unavailable)"
+
+
+def has_season_pages(sources, src) -> bool:
+    """Does the per-page show of `src` have a ticked season-named page (Season N >= 1) next to it?"""
+    return any(x is not src and x.name == src.name and getattr(x, "per_page", False)
+               and isinstance(getattr(x, "page_season", None), int) and x.page_season >= 1 for x in sources)
+
+
+def page_mapper(src, sonarr_rows=None, tmdb_series=None, say_fn=None, refs: bool = False):
+    """seasons.PageMap of one per-page site source (None for the old form and for YouTube). sonarr_rows: Sonarr's
+    episode list of the show (the rows sonarr_owned already fetched; None / empty = unavailable). An absolute page
+    resolves its mapping by seasons.resolve_absolute: saved `<site>_season_starts`, else Sonarr's absolute numbers /
+    counts, else TMDB's cumulative season counts (one log line). With none of them: refs (the show has a ticked
+    season page, whose post dates may suggest the starts - logged after the scan, never applied) -> maps nothing, as
+    before; else Season 1 continuous with a warning row (unknown_split_warning)."""
+    from donghua import seasons
+    if not getattr(src, "per_page", False) or src.kind not in settings_mod.SITE_KINDS or src.page_season is None:
+        return None
+    rows = list(sonarr_rows or ())
+    pm = seasons.PageMap(src.kind, src.page_season, src.episode_offset,
+                         specials={r["episodeNumber"] for r in rows if isinstance(r, dict) and r.get("seasonNumber") == 0
+                                   and isinstance(r.get("episodeNumber"), int)} if rows else None)
+    if src.page_season == seasons.ABSOLUTE:
+        api, amap, _ = seasons.resolve_absolute(None, rows, tmdb_series)
+        pm.source, pm.amap, pm.starts = seasons.resolve_absolute(getattr(src, "season_starts", None), rows, tmdb_series)
+        if pm.source == seasons.SOURCE_MANUAL:
+            pm.amap, pm.api_source = amap, api           # kept for the cross-check note only
+        elif pm.source == seasons.SOURCE_TMDB:
+            (say_fn or say)(TMDB_FALLBACK_NOTE.format(kind=src.kind))
+        elif not pm.source and not refs:
+            pm.starts, pm.warning = {}, seasons.unknown_split_warning(src.kind)
+    return pm
+
+
+def page_report(mapper, entries, rows, ignored, sonarr: bool) -> tuple:
+    """(text, warning) of one per-page site source after build_plan: posts that map to nothing in Sonarr (mapped
+    nowhere, or 'unmatched'), and a warning when the page gave zero episode rows (owned rows count)."""
+    from donghua import seasons
+    posts = [e for e in entries if planner.classify_entry(e)[0].kind == "episode"]
+    useful = [r for r in rows if r.season is not None and r.episode is not None and r.status != "unmatched"]
+    lost = {id(e) for e in ignored} | {id(r.entry) for r in rows if r.status == "unmatched"}
+    return seasons.page_note(mapper.label, len(posts), len(lost), len(useful), mapper.reason if not useful else "",
+                             sonarr)
+
+
+def source_mapper(src, sonarr_rows, cache_dir, say_fn=None, refs: bool = False):
+    """page_mapper with the CLI's TMDB fallback: the series Find show cached (cache/tmdb/<id>.json), read only when
+    Sonarr gave no episode list. refs: see page_mapper (has_season_pages)."""
+    if not getattr(src, "per_page", False):
+        return None
+    return page_mapper(src, sonarr_rows, None if sonarr_rows else tmdb_cached_series(cache_dir, src.tmdb_id), say_fn,
+                       refs=refs)
+
+
+def plan_note(src, mapper, entries, rows, ignored, sonarr: bool) -> tuple:
+    """(text, warning) of one source after build_plan: per-page shows report posts that map to nothing (warning: the
+    page gave zero rows, or an absolute page has no season split and is read as Season 1 continuous); the old form
+    keeps its 'N posts outside S3 ignored' line."""
+    if mapper is not None and mapper.warning:
+        return mapper.warning, True
+    if mapper is not None:
+        return page_report(mapper, entries, rows, ignored, sonarr)
+    return planner.out_of_season_note(src.kind, len(ignored), target_season(src)), False
+
+
+def offset_hints(pages) -> list:
+    """pages: [(src, mapper, entries)] of ONE per-page show. Pairs the season pages' posts with each absolute page's
+    posts by date -> [(src, (offset, agreeing, paired))] for the absolute pages whose dates point at another offset.
+    Never applied: the caller logs seasons.suggestion_note and the GUI shows it in Find show."""
+    from donghua import seasons
+    season_posts = []
+    for src, pm, entries in pages:
+        if pm is None or pm.season == seasons.ABSOLUTE:
+            continue
+        for e in entries:
+            p = planner.classify_entry(e)[0]
+            se = pm(p.episode) if p.kind == "episode" else None
+            if se and e.post_date:
+                season_posts.append((e.post_date, *se))
+    out = []
+    for src, pm, entries in pages:
+        if pm is None or pm.season != seasons.ABSOLUTE or not pm.amap or pm.starts is not None:
+            continue
+        posts = [(e.post_date, p.episode) for e in entries
+                 if e.post_date and (p := planner.classify_entry(e)[0]).kind == "episode"]
+        hint = seasons.suggest_offset_by_date(season_posts, posts, pm.amap, current=src.episode_offset)
+        if hint:
+            out.append((src, hint))
+    return out
+
+
+def entry_posts(entries, mapper=None, offset: int = 0) -> list:
+    """[(post date, number)] of the episode posts of one page: number + offset, or (mapper given) the post's mapped
+    season-local episode. Posts without a date or a number are left out."""
+    out = []
+    for e in entries:
+        p = planner.classify_entry(e)[0]
+        if not e.post_date or p.kind != "episode" or p.episode is None:
+            continue
+        if mapper is None:
+            out.append((e.post_date, p.episode + offset))
+        elif (se := mapper(p.episode)) is not None:
+            out.append((e.post_date, se[1]))
+    return out
+
+
+def season_start_hints(pages) -> list:
+    """pages: [(src, mapper, entries)] of ONE per-page show after a scan. Every absolute page's posts are matched by
+    date against the season pages of the scan (seasons.match_season_starts) -> [(src, results, notes)]. notes: a
+    match that disagrees with the mapping in use (API list or saved starts - which still applies), the saved starts
+    against the API list, and (no mapping at all) the suggestion. Nothing is ever applied here."""
+    from donghua import seasons
+    refs = [(seasons.ref_label(src.kind, pm.season), pm.season, entry_posts(entries, pm))
+            for src, pm, entries in pages if pm is not None and isinstance(pm.season, int) and pm.season >= 1]
+    out = []
+    for src, pm, entries in pages:
+        if pm is None or pm.season != seasons.ABSOLUTE:
+            continue
+        res = seasons.match_season_starts(entry_posts(entries, offset=pm.offset), refs) if refs else {}
+        notes = []
+        if pm.source == seasons.SOURCE_MANUAL:
+            notes += seasons.cross_check_notes(src.kind, res, "saved season starts", starts=pm.starts)
+            for s, st in sorted((pm.starts or {}).items()):
+                api = seasons.amap_start(pm.amap, s)
+                if api is not None and api != st:
+                    notes.append(f"{src.kind}: saved season starts put Season {s} at episode {st}, {pm.api_source} "
+                                 f"say {api} - saved season starts used")
+        elif pm.source:
+            notes += seasons.cross_check_notes(src.kind, res, pm.source, amap=pm.amap)
+        else:
+            notes += [seasons.starts_suggestion_note(src.kind, r) if r.ok else seasons.start_text(src.kind, r)
+                      for _s, r in sorted(res.items())]
+        out.append((src, res, notes))
+    return out
+
+
+def downloaded_seasons(hist, series: str, staged=(), tmdb_series=None) -> dict:
+    """Without Sonarr (per-page show): {season: (episodes downloaded or staged, episodes | None)}. Counted from the
+    app's own history (history.json, by series) plus `staged` {(season, episode)} (this scan's staged rows); the
+    episode count is TMDB's when known."""
+    import re
+    have = set(staged or ())
+    prefix = series.casefold() + "|"
+    for k in ((getattr(hist, "data", None) or {}).get("episodes") or {}):
+        m = re.match(r"S(\d+)E(\d+)$", k[len(prefix):]) if k.startswith(prefix) else None
+        if m:
+            have.add((int(m.group(1)), int(m.group(2))))
+    totals = {s.number: int(s.episodes or 0) or None for s in getattr(tmdb_series, "seasons", None) or ()}
+    out = {}
+    for s in {s for s, _e in have} | set(totals):
+        out[s] = (sum(1 for x, _e in have if x == s), totals.get(s))
+    return out
+
+
+# ---- Find show: episode LIST pages for the season-start date match ----------------------------------------------
+def list_cache_name(kind: str, url: str) -> str:
+    """Work file of one fetched episode list page (the cached series JSON reused by later matches)."""
+    import hashlib
+    return f"list_{kind}_{hashlib.sha1(url.encode('utf-8')).hexdigest()[:12]}.json"
+
+
+def list_fetch_plan(absolute, refs) -> list:
+    """The episode list pages a season-start match reads, in order: the absolute pages, then the ticked season pages,
+    then the found-but-unticked season pages - at most ONE page per season per site (a ticked page wins).
+    absolute: [{kind, url}]; refs: [{kind, url, season, ticked}] -> [page dict]."""
+    out, seen, urls = [], set(), set()
+    for p in absolute:
+        if (p["kind"], p["url"]) not in urls:
+            urls.add((p["kind"], p["url"]))
+            out.append(p)
+    for p in sorted(refs, key=lambda p: not p.get("ticked")):
+        key = (p["kind"], p["season"])
+        if key in seen or (p["kind"], p["url"]) in urls:
+            continue
+        seen.add(key)
+        urls.add((p["kind"], p["url"]))
+        out.append(p)
+    return out
+
+
+def list_entries(ser, kind: str) -> list:
+    """Series JSON (worker `series`) -> [planner.Entry] with the post dates (no episode page is involved)."""
+    return [planner.Entry(p["url"].rstrip("/").rsplit("/", 1)[-1], p["title"], None, i, source=kind, post_url=p["url"],
+                          post_date=p.get("date") or "") for i, p in enumerate((ser or {}).get("posts") or (), 1)]
 
 
 def budget_note(kind, n, budget) -> str:
@@ -461,13 +676,14 @@ def cached_probe(env, kind, items, priority, cfg, cache=None, fresh=False, runne
 
 
 def site_entries(env, kind, src, cfg, series_title, skip, only, all_mirrors=False, wanted=None, later=None,
-                 notes=None, cache=None, fresh=False, probe_runner=None):
+                 notes=None, cache=None, fresh=False, probe_runner=None, mapper=None):
     """animexin / animekhor / lmanime / animekill / donghuastream: series page -> episode posts -> labeled mirrors -> probe on the
     usable mirrors. All traffic runs in the worker with a >=1.5 s gap and a request budget.
     The posts are filtered to this source's season and wanted episodes (wanted: Sonarr's {(s, e): title} when
     known; later: soft check, those episodes are fetched last) BEFORE any episode page is fetched, so the
     budget (source_budget: max_page_requests, or the source's own) is never spent on other seasons, numbers below 1 or done episodes.
     all_mirrors (GUI): probe every usable mirror, not only up to the first pass, and fill Entry.alts.
+    mapper (per-page seasons, page_mapper): the filter runs on each post's mapped (season, episode).
     -> [Entry] (probe fields filled) or None on failure."""
     from donghua.sources import animekhor
     if worker(env, "series", kind, src.playlist_url, f"/work/{kind}_series.json", "5", str(cfg.request_delay)) != 0:
@@ -481,10 +697,11 @@ def site_entries(env, kind, src, cfg, series_title, skip, only, all_mirrors=Fals
     tag = SITE_TAGS.get(kind, kind)
     budget = source_budget(cfg, kind)
     entries = [planner.Entry(p["url"].rstrip("/").rsplit("/", 1)[-1], p["title"], None, i, source=kind,
-                             post_url=p["url"], label=f"{tag}:{p['number']}")
+                             post_url=p["url"], label=f"{tag}:{p['number']}", post_date=p.get("date") or "")
                for i, p in enumerate(ser["posts"], 1)]
     ids = probe_ids(entries, src, cfg, series_title, skip, only, wanted=wanted,
-                    season=src.season + src.season_offset, later=later)
+                    season=None if getattr(src, "per_page", False) else src.season + src.season_offset,
+                    later=later, mapper=mapper)
     by_id = {e.id: e for e in entries}
     say(f"    '{ser['heading']}': {len(entries)} posts; fetching {len(ids)} episode pages ...")
     if not ids:
@@ -520,7 +737,7 @@ def site_entries(env, kind, src, cfg, series_title, skip, only, all_mirrors=Fals
         usable, why = animekhor.select_mirrors(ms, priority, cfg.accept_ambiguous_sub_label)
         ordered = animekhor.ordered_mirrors(ms, priority)
         # GUI: ambiguous-label mirrors (MULTI SUB ...) are probed too so their row shows the real quality, but they
-        # are sent `alt_only` - never the winner, never tickable (accept_ambiguous_sub_label is untouched)
+        # are sent `alt_only` - never the winner; a passing one is tickable by hand (confirm), never ticked by default
         amb = [m for m in ordered if m.lang in ("all", "unknown") and m not in usable] if all_mirrors else []
         if why:                               # enabled hosts exist but none is labeled English: never staged
             e.non_english, e.probe_error = True, why

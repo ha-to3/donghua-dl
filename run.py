@@ -21,7 +21,7 @@ import time
 import urllib.request
 from collections import Counter
 
-from donghua import naming, netmode, planner, quality, runcore, settings as settings_mod, subspref   # noqa: F401
+from donghua import naming, netmode, planner, quality, runcore, seasons, settings as settings_mod, subspref   # noqa: F401
 from donghua.history import History
 from donghua.runcore import (SITE_TAGS, VIDEO_EXTS, _split_names, apply_claims, assemble_probe, budget_note,   # noqa: F401
                              cached_probe, duration_note, fmt_dur, jdump, jload, key_text, label_word, make_checks,
@@ -149,9 +149,15 @@ def main() -> int:
     ap.add_argument("--add-source", action="append", default=[], metavar="KIND=URL[@EPISODE_OFFSET]",
                     help="in memory only (settings.ini is not written): add a site series page to the ONE "
                          "section named with --source, tried after its configured sources")
+    ap.add_argument("--allow-ambiguous-subs", action="store_true",
+                    help="for this run only: also use mirrors whose label does not say English (MULTI SUB, All Sub); "
+                         "same as accept_ambiguous_sub_label = true in settings.ini [subtitles]. Their subtitles may "
+                         "be another language or missing.")
     opts = ap.parse_args()
 
     cfg = settings_mod.load(opts.settings)
+    if opts.allow_ambiguous_subs:
+        cfg.accept_ambiguous_sub_label = True
     subs_mode = opts.subs or cfg.subs_preference      # v7.19
     bad = unknown_sources(cfg.sources, opts.source)
     if not bad and opts.add_source:
@@ -196,7 +202,7 @@ def main() -> int:
     if not key:
         say("NOTE: SONARR_API_KEY is empty in .env - no real titles available.")
     sources = select_sources(cfg.sources, opts.source)
-    sdata, owned_by, said = {}, {}, []
+    sdata, owned_by, said, rows_by = {}, {}, [], {}
     for src in sources:
         sdata[src.name], owned_by[src.name] = None, set()
         if sonarr:
@@ -208,7 +214,9 @@ def main() -> int:
                 say(f"WARNING: Sonarr unavailable for '{src.series}': {exc}")
                 continue
             # v7.16 skip-owned (GET /api/v3/episode hasFile); unavailable -> ONE line, staged-only skip
-            owned_by[src.name] = sonarr_owned(sonarr, ser["id"], lambda m: said or (said.append(m), say(m)))
+            rows_by[src.name] = []                     # per-page seasons: the same rows map absolute numbers
+            owned_by[src.name] = sonarr_owned(sonarr, ser["id"], lambda m: said or (said.append(m), say(m)),
+                                              rows_out=rows_by[src.name])
     can_stage = all(v is not None for v in sdata.values()) or opts.offline_titles
     if not can_stage and not opts.dry_run:
         say("Sonarr data is unavailable: showing the PLAN ONLY, nothing will be downloaded.")
@@ -244,6 +252,7 @@ def main() -> int:
     mstats = {}
     claimed = {}    # (series, season, episode) -> source kind that already planned it in this run
     notes = []      # per-source summary lines: posts outside the season, pages cut off by the request budget
+    pages = []      # per-page seasons: (source, mapper, entries) for the post-date offset suggestion
     all_jobs = []   # (row, source, series_title)
     rc = 0
     started = []    # v7.23: the services THIS run brought up; only these are stopped at the end
@@ -274,11 +283,13 @@ def main() -> int:
             done, skip = make_checks(hist, staging, claimed)
             owned = owned_check(owned_by.get(src.name) or set(), series_title)
             skip = or_checks(skip, owned)          # v7.16: owned in Sonarr -> no page fetch, no probe
+            mapper = runcore.source_mapper(src, rows_by.get(src.name), CACHE, say,   # per-page seasons (else None)
+                                           refs=runcore.has_season_pages(sources, src))
 
             if src.kind in settings_mod.SITE_KINDS:
                 say(f"\n[3] Source '{src.name}' ({src.kind}): reading the series page through the VPN ...")
                 entries = site_entries(env, src.kind, src, cfg, series_title, skip, only, wanted=eps, notes=notes,
-                                       cache=pcache, fresh=opts.fresh)
+                                       cache=pcache, fresh=opts.fresh, mapper=mapper)
                 if entries is None:
                     stats["errors"] += 1
                     continue
@@ -311,11 +322,13 @@ def main() -> int:
                                       min_min=cfg.min_minutes, max_min=cfg.max_minutes, sonarr_eps=eps,
                                       done_check=done, allow_fallback=cfg.allow_fallback,
                                       target_season=target_season(src), ignored=(ignored := []),
-                                      owned_check=owned, site_max_min=site_max_minutes(cfg))
-            note = planner.out_of_season_note(src.kind, len(ignored), target_season(src))
+                                      owned_check=owned, site_max_min=site_max_minutes(cfg), mapper=mapper)
+            note, warn = runcore.plan_note(src, mapper, entries, rows, ignored, eps is not None)
             if note:
-                say("    " + note)
-                notes.append(note)
+                say("    " + ("WARNING: " if warn else "") + note)
+                notes.append(("WARNING: " if warn else "") + note)
+            if mapper is not None:
+                pages.append((src, mapper, entries))
             subs_skip(rows, subs_mode, stats, per_source[src.kind])     # v7.19: before the claims
             apply_claims(rows, series_title, src.kind, claimed)
             print_plan(rows, f"{src.name} [{src.kind}]")
@@ -344,6 +357,14 @@ def main() -> int:
                     all_jobs.append((r, src, series_title))
                     claimed.setdefault((series_title.casefold(), r.season, r.episode), src.kind)
 
+        for src, hint in runcore.offset_hints(pages):      # per-page seasons: suggested, never applied
+            line = seasons.suggestion_note(src.kind, hint)
+            say("    " + line)
+            notes.append(line)
+        for _src, _res, lines in runcore.season_start_hints(pages):     # season starts by post date: notes only
+            for line in lines:
+                say("    " + line)
+                notes.append(line)
         n = len(all_jobs)
         say(f"\nPlan summary: {n} new episode(s) to download.")
         if plan_only or n == 0:

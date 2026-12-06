@@ -36,6 +36,7 @@ class Entry:
     # GUI only: the other mirrors of the same post (all-mirror probe), each {mirror, mirror_url, mirror_label,
     # status (new | no-1080p | no-info | non-english), reason, has_1080, max_height, duration, subs}
     alts: list = field(default_factory=list)
+    post_date: str = ""            # site posts: the date the series page lists (per-page offset suggestion)
 
 
 @dataclass
@@ -50,6 +51,7 @@ class Row:
     ep_title: str = ""
     series: str = ""
     alt: bool = False        # GUI only: a passing alternative of the episode's try-order winner (starts unticked)
+    ambiguous: bool = False  # GUI only: ambiguous-label mirror (status stays non-english) the user may tick to download anyway
 
     @property
     def source_mirror(self) -> str:
@@ -100,19 +102,27 @@ def classify_entry(e: Entry, min_min=8, max_min=35, site_max_min=SITE_MAX_MINUTE
     return p, duration_reason(e.duration, min_min, site_max_min)
 
 
+UNMAPPED = (-1, 0)          # per-page seasons: the key of a post that maps to no (season, episode) - never wanted
+
+
 def classify_entries(entries, default_season, season_offset=0, episode_offset=0, min_min=8, max_min=35,
-                     site_max_min=SITE_MAX_MINUTES, held=None):
+                     site_max_min=SITE_MAX_MINUTES, held=None, mapper=None):
     """-> (non-episode rows, groups {(season, episode): [Entry]}).
     held (a dict, when given) receives the duration-rejected single-episode site posts as
-    {(season, episode): [(Entry, reason)]}; without it they become compilation / extra rows (old behaviour)."""
+    {(season, episode): [(Entry, reason)]}; without it they become compilation / extra rows (old behaviour).
+    mapper (per-page seasons, site posts): post number -> (season, episode) | None (seasons.PageMap; it applies the
+    page's own offset); default_season / the offsets are then not used. None -> the UNMAPPED key."""
     rows, groups = [], {}
     for e in entries:
         p, why = classify_entry(e, min_min, max_min, site_max_min)
         if p.kind != "episode":
             rows.append(Row(e, p.kind, reason=p.reason))
             continue
-        s = (p.season if p.season is not None else default_season) + season_offset
-        key = (s, (p.episode or 0) + episode_offset)
+        if mapper is not None and e.source != "youtube":
+            key = mapper(p.episode) or UNMAPPED
+        else:
+            s = (p.season if p.season is not None else default_season) + season_offset
+            key = (s, (p.episode or 0) + episode_offset)
         if why:
             if held is not None:
                 held.setdefault(key, []).append((e, why))
@@ -168,8 +178,10 @@ def _mirror_rows(row: Row, s, ep, series) -> list[Row]:
             status = "no-info"                      # never trust a pass flag without a stream URL
         reason = f"alternative to {row.source_mirror}" if status == "new" else (a.get("reason") or status)
         e.probe_error = a.get("tip") or e.probe_error
-        out.append(Row(e, status, s, ep, reason=reason, target=row.target if status == "new" else "",
-                       height=row.height, ep_title=row.ep_title, series=series, alt=True))
+        # an ambiguous-label mirror that passed 1080p with a real stream URL may be ticked by hand (never by default)
+        amb = bool(a.get("ambiguous")) and status == "non-english" and bool(e.has_1080 and e.mirror_url and row.target)
+        out.append(Row(e, status, s, ep, reason=reason, target=row.target if status == "new" or amb else "",
+                       height=row.height, ep_title=row.ep_title, series=series, alt=True, ambiguous=amb))
     return out
 
 
@@ -178,7 +190,7 @@ def build_plan(entries, *, series: str, default_season: int, season_offset=0, ep
                done_check: Callable[[str, int, int, str], bool] = lambda *a: False,
                allow_fallback=False, alternatives=False, target_season=None, ignored=None,
                owned_check=None, site_max_min=SITE_MAX_MINUTES, titles: dict | None = None,
-               untitled: bool = False) -> list[Row]:
+               untitled: bool = False, mapper=None) -> list[Row]:
     """sonarr_eps: {(season, episode): title}, or None when Sonarr is unavailable (titles become 'TBA').
     Lite build: titles = {(season, episode): name} from TMDB (used when Sonarr gives none); untitled=True names an
     episode without a known title `Show - S01E12` instead of using 'TBA' (default False = the Docker build's naming).
@@ -186,10 +198,11 @@ def build_plan(entries, *, series: str, default_season: int, season_offset=0, ep
     alternatives (GUI): the non-winning entries / mirrors of an episode are judged with the same checks as the
     winner instead of becoming 'dup-skipped'; the passing ones are 'new' rows with alt=True. The winner row
     (status, reason, target) is identical either way, so the CLI plan (alternatives=False) is unchanged.
-    v7.18: a single-episode site post outside [min_min, site_max_min] gets its own S/E row (see held_rows)."""
+    v7.18: a single-episode site post outside [min_min, site_max_min] gets its own S/E row (see held_rows).
+    mapper (per-page seasons): see classify_entries; posts it maps to nothing go to `ignored`."""
     held = {}
     rows, groups = classify_entries(entries, default_season, season_offset, episode_offset, min_min, max_min,
-                                    site_max_min, held)
+                                    site_max_min, held, mapper)
     # No row ever has an episode < 1: posts whose number + offset is below 1, or (target_season given: a site
     # series page is one season) whose season maps outside target_season, belong to other seasons - they get
     # no row and go to `ignored` (a list) when given (one log line per source: out_of_season_note).
@@ -294,6 +307,7 @@ def held_rows(held, groups, planned, *, series, sonarr_eps, done_check, allow_fa
             row.alt = bool(groups.get((s, ep))) or any(r.season == s and r.episode == ep for r in out)
             mirrors = _mirror_rows(replace(row, status="new"), s, ep, series) if e.alts else []
             for mr in mirrors:                        # the post is held: so are its passing mirrors (never a default)
+                mr.ambiguous = False                  # an ambiguous mirror of a held post stays locked
                 own = duration_reason(mr.entry.duration, min_min, site_max_min)
                 if mr.status == "new":
                     mr.status, mr.reason = HELD, own or f"{why} (on {row.source_mirror})"
@@ -377,15 +391,17 @@ def wanted_episode(s, ep, wanted=None, season=None) -> bool:
 
 
 def ids_to_probe(entries, default_season, season_offset, episode_offset, min_min, max_min, done_check, series,
-                 wanted=None, season=None, later=None, site_max_min=SITE_MAX_MINUTES):
+                 wanted=None, season=None, later=None, site_max_min=SITE_MAX_MINUTES, mapper=None):
     """Video ids worth a page fetch / format probe, BEFORE any request is spent: single episodes that are
     wanted (see wanted_episode) and whose S/E is not already done. Order = what the request budget should be
     spent on first: episodes not yet covered (later(series, s, e) False, e.g. no earlier source planned them),
     then the rest, each by season/episode. v7.18: a site post held for its duration is still probed (its row is
-    listed with the probe's quality); YouTube uploads over max_minutes stay compilations and are not probed."""
+    listed with the probe's quality); YouTube uploads over max_minutes stay compilations and are not probed.
+    mapper (per-page seasons): the filter runs on the MAPPED (season, episode), so an absolute page never spends
+    the budget on owned / staged seasons, whatever order the site lists its posts in."""
     held = {}
     _, groups = classify_entries(entries, default_season, season_offset, episode_offset, min_min, max_min,
-                                 site_max_min, held)
+                                 site_max_min, held, mapper)
     for key, posts in held.items():
         groups.setdefault(key, []).extend(e for e, _ in posts)
     first, rest = [], []

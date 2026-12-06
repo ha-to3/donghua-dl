@@ -27,13 +27,16 @@ class History:
         return video_id in self.data["videos"]
 
     def record(self, series, season, episode, video_id, path, when: str = "",
-               source: str = "youtube", mirror: str = "", subs: str = "", mirror_label: str = "") -> None:
-        """One entry per (series, season, episode) regardless of source: this is what dedupes across sources."""
+               source: str = "youtube", mirror: str = "", subs: str = "", mirror_label: str = "",
+               ambiguous_override: bool = False) -> None:
+        """One entry per (series, season, episode) regardless of source: this is what dedupes across sources.
+        ambiguous_override: the user ticked an ambiguous-subs mirror by hand (entry gets "ambiguous_subs_override")."""
         k = ep_key(series, season, episode)
         with self._lock:
             self.data["episodes"][k] = {"video_id": video_id, "path": path, "when": when,
                                         "source": source, "mirror": mirror, "subs": subs,
-                                        "mirror_label": mirror_label}
+                                        "mirror_label": mirror_label,
+                                        **({"ambiguous_subs_override": True} if ambiguous_override else {})}
             self.data["videos"][video_id] = k
             self.save()
 

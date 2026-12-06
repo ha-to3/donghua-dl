@@ -209,7 +209,10 @@ class Node(QTreeWidgetItem):
     def __lt__(self, other):
         a, b = self.data(0, ROLE_SORT), other.data(0, ROLE_SORT)
         if a is not None and b is not None:
-            return a < b
+            try:
+                return a < b
+            except TypeError:                 # a warning row (int key) next to an episode (show name key): first
+                return isinstance(a[0], int)
         return super().__lt__(other)
 
 
@@ -248,37 +251,80 @@ class EpisodeTree(QTreeWidget):
         items = self.pm.items
         bold = QFont(self.font())
         bold.setBold(True)
-        for key, idxs in m.group_episodes(items):
-            first = items[idxs[0]]
-            title = first.title if first.title and first.title != "TBA" else ""
-            ep = Node([f"{first.se}   {title}".rstrip() if first.se != "-" else f"-   {first.show}", "", "", ""])
-            ep.setData(0, ROLE_KIND, ("ep", key))
-            ep.setData(0, ROLE_SORT, (first.show.casefold(), 99 if first.season is None else first.season,
-                                      first.episode or 0, idxs[0]))
-            ep.setFont(COL_EP, bold)
-            self.addTopLevelItem(ep)
-            self.ep_nodes[key] = (ep, idxs)
-            for src, sidx in shown_groups(items, idxs):
-                g = Node([src, "", "", m.usable_text(items, sidx)])
-                g.setData(0, ROLE_KIND, ("group", key))
-                g.setData(0, ROLE_SORT, (sidx[0],))          # source groups and mirrors keep plan (try / page) order
-                g.setFlags(Qt.ItemFlag.ItemIsEnabled)
-                ep.addChild(g)
-                self.group_nodes[(key, src)] = g
-                for n in sidx:
-                    it = items[n]
-                    c = Node([it.mirror, "", "", ""])
-                    c.setData(0, ROLE_KIND, ("row", n))
-                    c.setData(0, ROLE_SORT, (n,))
-                    c.setData(0, ROLE_ITEM, it)
-                    c.setData(COL_STATUS, ROLE_ITEM, it)
-                    g.addChild(c)
-                    self.row_nodes[n] = c
-                    self.row_ep[n] = key
+        # per-page show (pm.seasons not None): zero-row page warnings first (greyed), then one header per season
+        # "Season N  x of y in Sonarr - k new"; a fully owned season is collapsed and greyed. Else: as before.
+        seasons = getattr(self.pm, "seasons", None)
+        self.season_nodes, self.grey_eps = {}, set()
+        for n, text in enumerate(getattr(self.pm, "warnings", None) or ()):
+            w = Node([f"⚠ {text}", "", "", ""])
+            w.setData(0, ROLE_KIND, ("warning", n))
+            w.setData(0, ROLE_SORT, (-1, n))
+            w.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            w.setToolTip(COL_EP, text)
+            w.setForeground(COL_EP, QColor(T["muted"]))
+            self.addTopLevelItem(w)
+            w.setFirstColumnSpanned(True)
+        if seasons is None:
+            groups = [(None, False, m.group_episodes(items))]
+        else:
+            groups = []
+            # no Sonarr: pm.downloaded (the app's own history) gives "x of y downloaded" headers and the greying
+            for s, text, owned, eps in m.season_sections(items, seasons, getattr(self.pm, "downloaded", None)):
+                h = Node([text, "", "", ""])
+                h.setData(0, ROLE_KIND, ("season", s, owned))
+                h.setData(0, ROLE_SORT, (999 if s is None else s, 0))
+                h.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                h.setFont(COL_EP, bold)
+                if owned:
+                    h.setForeground(COL_EP, QColor(T["muted"]))
+                self.addTopLevelItem(h)
+                h.setFirstColumnSpanned(True)
+                self.season_nodes[s] = h
+                groups.append((h, owned, eps))
+        for header, owned, eps in groups:
+            for key, idxs in eps:
+                self._add_episode(key, idxs, header, bold)
+                if owned:
+                    self.grey_eps.add(key)
         self.setSortingEnabled(True)
         self.sortItems(COL_EP, Qt.SortOrder.AscendingOrder)
+        for h in self.season_nodes.values():           # fully owned seasons collapsed, the rest open
+            h.setExpanded(not h.data(0, ROLE_KIND)[2])
         self._syncing = False
         self.refresh_all()
+
+    def _add_episode(self, key, idxs, header, bold):
+        """One episode node (top level, or under its season header) with its source groups and mirror rows."""
+        items = self.pm.items
+        first = items[idxs[0]]
+        title = first.title if first.title and first.title != "TBA" else ""
+        ep = Node([f"{first.se}   {title}".rstrip() if first.se != "-" else f"-   {first.show}", "", "", ""])
+        ep.setData(0, ROLE_KIND, ("ep", key))
+        ep.setData(0, ROLE_SORT, (first.show.casefold(), 99 if first.season is None else first.season,
+                                  first.episode or 0, idxs[0]))
+        ep.setFont(COL_EP, bold)
+        if header is None:
+            self.addTopLevelItem(ep)
+        else:
+            header.addChild(ep)
+        self.ep_nodes[key] = (ep, idxs)
+        for src, sidx in shown_groups(items, idxs):
+            g = Node([src, "", "", m.usable_text(items, sidx)])
+            g.setData(0, ROLE_KIND, ("group", key))
+            g.setData(0, ROLE_SORT, (sidx[0],))          # source groups and mirrors keep plan (try / page) order
+            g.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            ep.addChild(g)
+            self.group_nodes[(key, src)] = g
+            for n in sidx:
+                it = items[n]
+                c = Node([it.mirror, "", "", ""])
+                c.setData(0, ROLE_KIND, ("row", n))
+                c.setData(0, ROLE_SORT, (n,))
+                c.setData(0, ROLE_ITEM, it)
+                c.setData(COL_STATUS, ROLE_ITEM, it)
+                g.addChild(c)
+                self.row_nodes[n] = c
+                self.row_ep[n] = key
 
     # ---- render ----
     def refresh_all(self):
@@ -349,6 +395,9 @@ class EpisodeTree(QTreeWidget):
             g.setText(COL_STATUS, m.usable_text(items, sidx))
             for n in sidx:
                 self._render_row(n)
+        if key in getattr(self, "grey_eps", ()):         # per-page show: an episode of a fully owned season
+            for c in range(len(TREE_COLUMNS)):
+                ep.setForeground(c, muted)
         self._syncing = False
 
     @staticmethod
@@ -404,7 +453,7 @@ class EpisodeTree(QTreeWidget):
     def item_at(self, node):
         """Context-menu target: a mirror row -> its PlanItem; an episode -> its pick (else its first row)."""
         kind = node.data(0, ROLE_KIND) if node else None
-        if not kind:
+        if not kind or kind[0] not in ("row", "ep", "group"):     # a season header / warning row: no item
             return None
         if kind[0] == "row":
             return self.pm.items[kind[1]]

@@ -8,7 +8,7 @@ import time
 
 from PyQt6.QtCore import QAbstractTableModel, QModelIndex, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QActionGroup, QColor, QDesktopServices, QGuiApplication, QIcon, QPixmap
-from PyQt6.QtWidgets import (QCheckBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
+from PyQt6.QtWidgets import (QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
                              QMenuBar, QMessageBox, QProgressBar,
                              QPushButton, QSizePolicy, QSpinBox, QStackedWidget, QTreeWidget, QTreeWidgetItem,
                              QVBoxLayout, QWidget)
@@ -306,9 +306,21 @@ class PlanModel(QAbstractTableModel):
         self.items: list = []
         self.locked = False                      # True while a scan / download runs: ticks cannot change
         self.subs_mode = "any"                   # v7.19: toolbar "Subs" (default picks, hidden mirrors)
+        self.seasons = None                      # per-page show: {season: (with file, episodes)} -> season headers
+        self.warnings: list = []                 # per-page show: pages that gave zero rows (greyed tree rows)
+        self.downloaded = None                   # per-page show without Sonarr: {season: (downloaded, episodes | None)}
+        self.gate = m.AmbiguousGate(lambda it: self.confirm_ambiguous(it))   # ticking an ambiguous-subs mirror asks once per session
 
-    def set_items(self, items):
+    def confirm_ambiguous(self, item) -> bool:
+        """The Yes/No box for the first ambiguous-mirror tick of the session (tests replace this method)."""
+        box = QMessageBox(QMessageBox.Icon.Warning, "Unverified subtitles", m.ambiguous_prompt(item),
+                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        return box.exec() == QMessageBox.StandardButton.Yes
+
+    def set_items(self, items, seasons=None, warnings=(), downloaded=None):
         self.beginResetModel()
+        self.seasons, self.warnings, self.downloaded = seasons, list(warnings), downloaded
         self.items = list(items)
         self.endResetModel()
         self.changed.emit()
@@ -370,10 +382,11 @@ class PlanModel(QAbstractTableModel):
             if not it.checkable or self.locked:
                 return False
             # radio per episode: ticking one found source/mirror unticks the other row(s) of that episode
-            for n in m.set_tick(self.items, index.row(), Qt.CheckState(value) == Qt.CheckState.Checked):
+            on = Qt.CheckState(value) == Qt.CheckState.Checked
+            for n in m.set_tick(self.items, index.row(), on, self.gate):
                 self.dataChanged.emit(self.index(n, 0), self.index(n, 0))
             self.changed.emit()
-            return True
+            return it.ticked == on                  # False: an ambiguous tick was declined (the view repaints unticked)
         return False
 
     def touch(self, rid):
@@ -691,7 +704,8 @@ class MainWindow(QWidget):
                     self.on_log(f"Could not save subs_preference to settings.ini: {exc}")
         if self.model.items and not self.model.locked:
             n = m.apply_subs_mode(self.model.items, mode)
-            self.model.set_items(self.model.items)          # model reset -> the tree rebuilds (hidden rows dropped)
+            # model reset -> the tree rebuilds (hidden rows dropped; season headers / warnings kept)
+            self.model.set_items(self.model.items, self.model.seasons, self.model.warnings, self.model.downloaded)
             self.on_log(f"Subs: {subspref.LABELS[mode]} - {m.plural(n, 'episode')} re-picked.")
         else:
             self.on_log(f"Subs: {subspref.LABELS[mode]}.")
@@ -1058,7 +1072,9 @@ class MainWindow(QWidget):
         m.default_picks(items)                         # default = first usable source/mirror in try order
         if self.model.subs_mode != "any":              # v7.19 (any: exactly the v7.18 picks)
             m.apply_subs_mode(items, self.model.subs_mode)
-        self.model.set_items(items)
+        # per-page show: season headers + zero-row warnings (None / [] for every other scan: the tree is unchanged)
+        self.model.set_items(items, getattr(self.engine, "scan_seasons", None), getattr(self.engine, "scan_warnings", ()),
+                             getattr(self.engine, "scan_downloaded", None))
         self.stack.setCurrentIndex(1)
         self.set_busy(False)
         note = "" if can_stage else "Sonarr is unavailable: plan only, nothing can be ticked."
@@ -1206,15 +1222,136 @@ POSTER_W, POSTER_H = 46, 69          # w92 posters are shown at about this size
 
 
 NO_SOURCE_TICKED = "Tick at least one source in the main window"
+TITLE_ROLE = Qt.ItemDataRole.UserRole + 1     # Find show: the page title a site search gave ("" = remembered only)
+STARTS_TIP = ("Absolute page: the episode number (after this page's offset) where a season begins; Season 1 starts at "
+              "1. Saved as <site>_season_starts when you press Use this show.")
+
+
+class StartsEditor(QWidget):
+    """Find show, one ticked ABSOLUTE page: rows "Season N starts at episode [X]" (+ / - rows) and the post-date match
+    text. Pre-filled from the saved `<site>_season_starts`, else from the date match (values + tooltip; a season the
+    dates could not settle gets an empty row). Nothing is saved until Use this show."""
+
+    def __init__(self, kind, parent=None):
+        super().__init__(parent)
+        self.kind, self.rows = kind, []
+        self.saved = False                       # pre-filled from saved values: a later match never overwrites them
+        self.touched = False                     # edited by hand: a later match only updates the text
+        self.on_resize = lambda: None
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
+        self.rows_box = QVBoxLayout()
+        self.rows_box.setSpacing(2)
+        lay.addLayout(self.rows_box)
+        bar = QHBoxLayout()
+        self.add_btn = QPushButton("+ Season start")
+        self.add_btn.setToolTip("Add a row 'Season N starts at episode X' for this absolute page.")
+        self.add_btn.clicked.connect(self._user_add)
+        self.match = QLabel("")
+        self.match.setWordWrap(True)
+        self.match.setStyleSheet(_muted_css())
+        bar.addWidget(self.add_btn)
+        bar.addWidget(self.match, 1)
+        lay.addLayout(bar)
+
+    def _touch(self, *_a):
+        self.touched = True
+
+    def _user_add(self):
+        self.touched = True
+        self.add_row()
+
+    def add_row(self, season=None, value=None, placeholder="", tip=""):
+        w = QWidget()
+        h = QHBoxLayout(w)
+        h.setContentsMargins(0, 0, 0, 0)
+        spin = QSpinBox()
+        spin.setRange(2, 99)
+        spin.setPrefix("Season ")
+        spin.setValue(season or max([r[1].value() for r in self.rows] + [1]) + 1)
+        edit = QLineEdit()
+        edit.setFixedWidth(110)
+        edit.setPlaceholderText(placeholder or "episode")
+        if value is not None:
+            edit.setText(str(value))
+        edit.setToolTip(tip or STARTS_TIP)
+        rm = QPushButton("-")
+        rm.setFixedWidth(28)
+        rm.setToolTip("Remove this season start")
+        row = (w, spin, edit)
+        rm.clicked.connect(lambda: self.remove_row(row, user=True))
+        spin.valueChanged.connect(self._touch)
+        edit.textEdited.connect(self._touch)
+        h.addWidget(spin)
+        h.addWidget(QLabel("starts at episode"))
+        h.addWidget(edit)
+        h.addWidget(rm)
+        h.addStretch(1)
+        self.rows_box.addWidget(w)
+        self.rows.append(row)
+        self.on_resize()
+        return row
+
+    def remove_row(self, row, user=False):
+        if row in self.rows:
+            self.rows.remove(row)
+            row[0].setParent(None)
+            row[0].deleteLater()
+            self.touched = self.touched or user
+            self.on_resize()
+
+    def clear_rows(self):
+        for row in list(self.rows):
+            self.remove_row(row)
+
+    def fill(self, starts, saved=False):
+        """Rows from {season: episode} (saved values: saved=True)."""
+        self.clear_rows()
+        for s, e in sorted((starts or {}).items()):
+            self.add_row(s, e)
+        self.saved = saved and bool(starts)
+
+    def set_suggestions(self, results, texts):
+        """The date match (seasons.SeasonStart per season) of this page: its text always; the rows only when they hold
+        no saved value and were not edited."""
+        from donghua.seasons import start_text
+        self.match.setText("\n".join(texts))
+        self.match.setToolTip("\n".join(texts))
+        if self.saved or self.touched:
+            return
+        self.clear_rows()
+        for s, r in sorted((results or {}).items()):
+            text = start_text(self.kind, r)
+            self.add_row(s, r.start, "" if r.ok else "needs a start", text + "\n" + STARTS_TIP)
+        self.on_resize()
+
+    def values(self) -> dict:
+        """{season: episode} of the filled rows. ValueError on a non-number or a season given twice."""
+        out = {}
+        for _w, spin, edit in self.rows:
+            text = edit.text().strip()
+            if not text:
+                continue
+            try:
+                ep = int(text)
+            except ValueError:
+                raise ValueError(f"{self.kind}: Season {spin.value()} start must be a whole number, got {text!r}") from None
+            if spin.value() in out:
+                raise ValueError(f"{self.kind}: Season {spin.value()} has two starts")
+            out[spin.value()] = ep
+        return out
 
 
 class FindDialog(QDialog):
     """Find show (v7.7). With a TMDB key in .env: 1) title -> TMDB results (radio rows, posters), 2) the picked series
     runs the per-site search at once (TMDB name first, then its other titles). Without a key (or when TMDB fails) the
-    typed title is searched on the sites directly. There is no season input: the sites list each season as its own
-    series page, the user picks the page, and a new pick is saved with season 1 (the season of an earlier pick of the
-    same show is kept). Nothing is auto-chosen except the YouTube fallback, which is ticked when it found the show;
-    Save picks writes only the ticked picks (+ tmdb_id) to shows_discovered.ini."""
+    typed title is searched on the sites directly. There is no show-wide season input: per-page seasons - each ticked
+    site page shows the season detected from its title (Absolute / Specials (0) / Season N, editable) and its own
+    episode offset; one site may have several ticked pages of different seasons. "Use this show" saves ONE per-page
+    section for the show (an old `-sN` section of it is rewritten in that form). Nothing is auto-chosen except the
+    YouTube fallback, which is ticked when it found the show; only the ticked picks (+ tmdb_id) are written to
+    shows_discovered.ini."""
 
     def __init__(self, win):
         super().__init__(win)
@@ -1252,10 +1389,16 @@ class FindDialog(QDialog):
         self.hits.setMinimumHeight(3 * (POSTER_H + 8))
         self.hits.itemSelectionChanged.connect(self.on_hit_picked)
         self.tree = QTreeWidget()                # step 2: per-site results
-        self.tree.setColumnCount(3)
-        self.tree.setHeaderLabels(["Found", "S/E / type", "URL"])
-        self.tree.setColumnWidth(0, 380)
+        self.tree.setColumnCount(5)
+        self.tree.setHeaderLabels(["Found", "S/E / type", "URL", "Season", "Offset"])
+        self.tree.setColumnWidth(0, 330)
         self.tree.setColumnWidth(1, 110)
+        self.tree.setColumnWidth(2, 170)
+        self.tree.setColumnWidth(3, 120)
+        self._page_ctl = {}                      # per-page seasons: (kind, url) -> (season combo, offset edit) of a ticked page
+        self._starts_ctl = {}                    # ticked absolute page: (kind, url) -> (child row, StartsEditor)
+        self._match_thread, self._match_again = None, False   # season starts by post date (engine.match_season_starts)
+        self._match_results, self._match_texts = {}, {}
         self.tree.itemChanged.connect(self.on_changed)
         lay.addWidget(self.hits, 2)
         lay.addWidget(self.tree, 4)
@@ -1308,6 +1451,11 @@ class FindDialog(QDialog):
         if not tmdb_on:
             self.hits.clear()
 
+    def _clear_tree(self):
+        self._page_ctl = {}                      # the page controls go with their rows
+        self._starts_ctl = {}
+        self.tree.clear()
+
     def _busy(self, text):
         self.go.setEnabled(False)
         self.save.setEnabled(False)
@@ -1327,7 +1475,7 @@ class FindDialog(QDialog):
         if not self.tmdb_on:
             self._site_search(t)
             return
-        self.tree.clear()
+        self._clear_tree()
         self.hits.clear()
         self.series, self._tmdb_id, self._remembered, self._season = None, 0, {}, 1
         self.offset_note.setText("")
@@ -1378,7 +1526,7 @@ class FindDialog(QDialog):
             it = self.hits.item(i)
             it.setText(it.text().replace("\u25cf", "\u25cb", 1) if i != row else it.text().replace("\u25cb", "\u25cf", 1))
         self.series = None
-        self.tree.clear()
+        self._clear_tree()
         self.offset_note.setText("")
         self.save.setEnabled(False)
         hit = self.hit_list[row]
@@ -1431,11 +1579,11 @@ class FindDialog(QDialog):
     def _site_search(self, title, alts=()):
         kinds = self._ticked_kinds()
         if not kinds:
-            self.tree.clear()
+            self._clear_tree()
             self.save.setEnabled(False)
             self.note.setText(NO_SOURCE_TICKED)      # nothing is sent: no thread, no VPN
             return
-        self.tree.clear()
+        self._clear_tree()
         self._query = (title,)
         self._searched = tuple(kinds)
         self._busy(f"Searching '{title}' on " + ", ".join(SOURCE_LABELS[k] for k in kinds) + " ...")
@@ -1472,10 +1620,14 @@ class FindDialog(QDialog):
             f.setBold(True)
             top.setFont(0, f)
             self.tree.addTopLevelItem(top)
+            mine = {p["url"] for p in self._remembered.get("pages") or () if p["kind"] == kind} \
+                | {u for k, u in (self._remembered.get("urls") or {}).items() if k == kind}
             if isinstance(got, str) or not got:
                 top.setText(0, f"{names[kind]}: {got if isinstance(got, str) else 'nothing found'}")
                 top.setFirstColumnSpanned(True)
-                continue
+                if kind == "youtube" or not mine:
+                    continue
+                got = []                             # the remembered pages of this site are still listed below
             if kind == "youtube":
                 pick = QTreeWidgetItem([f"YouTube search: '{self._query[0]}' (fallback)",
                                         plural(sum(1 for v in got if v['kind'] == 'episode'), "episode"), ""])
@@ -1495,16 +1647,232 @@ class FindDialog(QDialog):
                     c = QTreeWidgetItem([h["title"], " / ".join(x for x in (h.get("kind"), h.get("status")) if x),
                                          h["url"]])
                     c.setFlags(c.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                    c.setCheckState(0, Qt.CheckState.Checked if (self._remembered.get("urls") or {}).get(kind) == h["url"]
+                    c.setCheckState(0, Qt.CheckState.Checked if h["url"] in mine
                                     else Qt.CheckState.Unchecked)       # remembered pick comes back ticked
                     c.setData(0, Qt.ItemDataRole.UserRole, ("pick", kind, h["url"]))
+                    c.setData(0, TITLE_ROLE, h["title"])
                     c.setToolTip(2, h["url"])
                     top.addChild(c)
+                    if h["url"] in mine:
+                        self._page_controls(c)
+                # a remembered page the search did not list (renamed / moved / not found): shown ticked, with the
+                # season detected from its URL exactly like a fresh pick, so a re-save never writes a blind season
+                shown = {h["url"] for h in got}
+                order = [p["url"] for p in self._remembered.get("pages") or () if p["kind"] == kind] + \
+                    [u for k, u in (self._remembered.get("urls") or {}).items() if k == kind]
+                for url in [u for u in dict.fromkeys(order) if u not in shown]:
+                    c = QTreeWidgetItem(["(remembered page, not in these results)", "", url])
+                    c.setFlags(c.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    c.setCheckState(0, Qt.CheckState.Checked)
+                    c.setData(0, Qt.ItemDataRole.UserRole, ("pick", kind, url))
+                    c.setData(0, TITLE_ROLE, "")
+                    c.setToolTip(0, "Remembered from your last pick; this search did not list it.")
+                    c.setToolTip(2, url)
+                    top.addChild(c)
+                    self._page_controls(c)
             top.setExpanded(True)
         self.tree.blockSignals(False)
+        self._queue_match()
         self.save.setEnabled(bool(self._picks()))
-        self.note.setText("Tick at most one series page per site, then Save picks. The YouTube search is ticked only as "
+        self.note.setText("Tick the series page(s) to use, then Use this show. Each ticked page shows its season "
+                          "(Absolute = the site counts episodes over the whole show); change it if it is wrong. Two pages "
+                          "of one site are fine when they are different seasons. The YouTube search is ticked only as "
                           "the last fallback (used when none of the sites has an episode); nothing else is chosen for you.")
+
+    # ---- per-page seasons: the season + offset controls of a ticked site page ----
+    def _season_choices(self) -> list:
+        """[(text, value)]: Absolute, Specials (0), Season 1..max(TMDB seasons, 10)."""
+        top = max([s.number for s in getattr(self.series, "seasons", None) or () if s.number >= 1] + [10])
+        return [("Absolute", "absolute"), ("Specials (0)", 0)] + [(f"Season {n}", n) for n in range(1, top + 1)]
+
+    def _remembered_page(self, kind, url):
+        return next((p for p in self._remembered.get("pages") or () if p["kind"] == kind and p["url"] == url), {})
+
+    def _page_controls(self, item):
+        """Create the Season combo + Offset field of a ticked site page (detected season, or the remembered one); an
+        Absolute page also gets its season start rows (_sync_starts)."""
+        from donghua.seasons import remembered_page_season
+        _, kind, url = item.data(0, Qt.ItemDataRole.UserRole)
+        if (kind, url) in self._page_ctl:
+            return self._page_ctl[(kind, url)]
+        rem = self._remembered_page(kind, url)
+        season = rem.get("season")
+        if season is None:              # a fresh pick, or a page of an OLD section: the same detection either way
+            title = item.data(0, TITLE_ROLE)
+            season = remembered_page_season(item.text(0) if title is None else title, url,
+                                            self._remembered.get("season") or 1)
+        combo = QComboBox()
+        choices = self._season_choices()
+        if isinstance(season, int) and season > len(choices) - 2:
+            choices += [(f"Season {n}", n) for n in range(len(choices) - 1, season + 1)]
+        for text, value in choices:
+            combo.addItem(text, value)
+        combo.setCurrentIndex(max(0, combo.findData(season)))
+        combo.setToolTip("Season this page serves (detected from its title; Absolute = one running episode count "
+                         "for the whole show). Saved as <site>_season.")
+        combo.currentIndexChanged.connect(lambda _i, it=item: self._season_changed(it))
+        edit = QLineEdit()
+        edit.setPlaceholderText("0")
+        if rem.get("offset") is not None:
+            edit.setText(str(rem["offset"]))
+        hint = (getattr(self.engine, "offset_hints", None) or {}).get((kind, url))
+        tip = "Added to this page's episode numbers before they are matched to Sonarr. Saved as <site>_episode_offset."
+        if hint:
+            edit.setPlaceholderText(f"suggested {hint[0]}")
+            tip += f"\nThe last scan's post dates suggest {hint[0]} ({hint[1]} of {hint[2]} match) - not applied."
+        edit.setToolTip(tip)
+        self.tree.setItemWidget(item, 3, combo)
+        self.tree.setItemWidget(item, 4, edit)
+        self._page_ctl[(kind, url)] = (combo, edit)
+        self._sync_starts(item)
+        return combo, edit
+
+    def _drop_controls(self, item):
+        d = item.data(0, Qt.ItemDataRole.UserRole)
+        if self._page_ctl.pop((d[1], d[2]), None) is not None:
+            self.tree.removeItemWidget(item, 3)
+            self.tree.removeItemWidget(item, 4)
+        self._sync_starts(item)
+
+    def _season_changed(self, item):
+        self._resolve_conflicts(item)
+        self._sync_starts(item)
+        self._queue_match()
+
+    # ---- season starts of a ticked Absolute page (rows + the post-date match) ----
+    def _sync_starts(self, item):
+        """A ticked page set to Absolute has its StartsEditor row (pre-filled: saved starts, else the date match of
+        this dialog or of the last scan); any other page has none."""
+        d = item.data(0, Qt.ItemDataRole.UserRole)
+        key = (d[1], d[2])
+        ctl = self._page_ctl.get(key)
+        want = ctl is not None and item.checkState(0) == Qt.CheckState.Checked and ctl[0].currentData() == "absolute"
+        have = self._starts_ctl.get(key)
+        if want and have is None:
+            child = QTreeWidgetItem([""])
+            child.setData(0, Qt.ItemDataRole.UserRole, ("starts", d[1], d[2]))
+            child.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            item.addChild(child)
+            child.setFirstColumnSpanned(True)
+            ed = StartsEditor(d[1])
+            ed.on_resize = lambda c=child, e=ed: c.setSizeHint(0, e.sizeHint())
+            self.tree.setItemWidget(child, 0, ed)
+            self._starts_ctl[key] = (child, ed)
+            saved = self._remembered_page(*key).get("starts") or {}
+            if saved:
+                ed.fill(saved, saved=True)
+                ed.match.setText("Saved season starts.")
+            res = self._match_results.get(key) or (getattr(self.engine, "start_hints", None) or {}).get(key)
+            if res:
+                from donghua.seasons import start_text
+                ed.set_suggestions(res, self._match_texts.get(key) or [start_text(d[1], r) for _s, r in sorted(res.items())])
+            ed.on_resize()
+            item.setExpanded(True)
+        elif not want and have is not None:
+            del self._starts_ctl[key]
+            self.tree.removeItemWidget(have[0], 0)
+            item.removeChild(have[0])
+
+    def _match_request(self):
+        """(absolute pages, season pages) for engine.match_season_starts: the ticked Absolute pages with their offset,
+        and every season-named page of the show - ticked (its Season) or only found (season from its title)."""
+        from donghua.seasons import detect_page_season
+        absolute, refs = [], []
+        for i in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(i)
+            for j in range(top.childCount()):
+                c = top.child(j)
+                d = c.data(0, Qt.ItemDataRole.UserRole)
+                if not d or d[0] != "pick" or d[1] == "youtube":
+                    continue
+                ctl = self._page_ctl.get((d[1], d[2]))
+                ticked = c.checkState(0) == Qt.CheckState.Checked and ctl is not None
+                try:
+                    off = int(ctl[1].text().strip() or 0) if ticked else 0
+                except ValueError:
+                    off = 0
+                season = ctl[0].currentData() if ticked else detect_page_season(c.data(0, TITLE_ROLE) or "", d[2])
+                if ticked and season == "absolute":
+                    absolute.append({"kind": d[1], "url": d[2], "offset": off})
+                elif isinstance(season, int) and season >= 1:
+                    refs.append({"kind": d[1], "url": d[2], "season": season, "offset": off, "ticked": ticked})
+        return absolute, refs
+
+    def _queue_match(self):
+        """Run the post-date match of the ticked Absolute pages (one at a time; a change while it runs reruns it)."""
+        if not callable(getattr(self.engine, "match_season_starts", None)) or not self._starts_ctl:
+            return
+        if self._match_thread is not None:
+            self._match_again = True
+            return
+        absolute, refs = self._match_request()
+        if not absolute:
+            return
+        if not refs:
+            for _c, ed in self._starts_ctl.values():
+                if not ed.match.text():
+                    ed.match.setText("No season page of this show was found to match post dates with.")
+            return
+        for _c, ed in self._starts_ctl.values():
+            if not ed.saved:
+                ed.match.setText("Matching post dates with the season pages ...")
+        th = TmdbThread(self.engine.match_season_starts, absolute, refs)
+        th.done.connect(self.on_matched)
+        th.failed.connect(self.on_match_failed)
+        self._match_thread = th
+        self.win._track(th)
+        th.start()
+
+    def _match_finished(self):
+        self._match_thread = None
+        if self._match_again:
+            self._match_again = False
+            self._queue_match()
+
+    def on_matched(self, res):
+        """Show each Absolute page's date match ('animexin: Season 2 starts at episode 31 (matched 9 posts by date
+        with animekhor S2)') and pre-fill its rows (suggestions: saved only by Use this show)."""
+        self._match_results.update(res.get("results") or {})
+        self._match_texts.update(res.get("texts") or {})
+        skipped = {(k, u): why for k, u, why in res.get("skipped") or ()}
+        for key, (_c, ed) in self._starts_ctl.items():
+            texts = list(self._match_texts.get(key) or [])
+            if key in skipped:
+                texts.append(f"{key[0]}: episode list not read: {skipped[key]}")
+            elif key in self._match_results and not texts:
+                texts.append(f"{key[0]}: no season page post matched by date")
+            if key in self._match_results or texts:
+                ed.set_suggestions(self._match_results.get(key) or {}, texts)
+        self._match_finished()
+
+    def on_match_failed(self, msg):
+        for _c, ed in self._starts_ctl.values():
+            ed.match.setText("Post-date match failed: " + msg)
+        self._match_finished()
+
+    def _page_season(self, item):
+        d = item.data(0, Qt.ItemDataRole.UserRole)
+        ctl = self._page_ctl.get((d[1], d[2]))
+        return ctl[0].currentData() if ctl else None
+
+    def _resolve_conflicts(self, item):
+        """Two ticked pages of one site must serve different seasons, and an Absolute page (the whole show) stands
+        alone: the other ticked pages of the site that clash with `item` are unticked."""
+        if item.checkState(0) != Qt.CheckState.Checked:
+            return
+        mine = self._page_season(item)
+        parent = item.parent()
+        self.tree.blockSignals(True)
+        for j in range(parent.childCount()):
+            c = parent.child(j)
+            if c is item or not c.data(0, Qt.ItemDataRole.UserRole) or c.checkState(0) != Qt.CheckState.Checked:
+                continue
+            other = self._page_season(c)
+            if "absolute" in (mine, other) or mine == other:
+                c.setCheckState(0, Qt.CheckState.Unchecked)
+                self._drop_controls(c)
+        self.tree.blockSignals(False)
+        self.save.setEnabled(bool(self._picks()))
 
     def _picks(self):
         out = {}
@@ -1514,19 +1882,39 @@ class FindDialog(QDialog):
                 c = top.child(j)
                 d = c.data(0, Qt.ItemDataRole.UserRole)
                 if d and d[0] == "pick" and c.checkState(0) == Qt.CheckState.Checked:
-                    out[d[1]] = d[2]
+                    out.setdefault(d[1], d[2])       # a site with 2+ ticked pages: its first page
+        return out
+
+    def _ticked_pages(self) -> list:
+        """[{kind, url, season, offset}] of the ticked site pages (tree order); offset None = the field is empty."""
+        out = []
+        for i in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(i)
+            for j in range(top.childCount()):
+                c = top.child(j)
+                d = c.data(0, Qt.ItemDataRole.UserRole)
+                if not d or d[0] != "pick" or d[1] == "youtube" or c.checkState(0) != Qt.CheckState.Checked:
+                    continue
+                combo, edit = self._page_controls(c)
+                text = edit.text().strip()
+                try:
+                    off = int(text) if text else None
+                except ValueError:
+                    raise ValueError(f"{d[1]} offset must be a whole number, got {text!r}") from None
+                st = self._starts_ctl.get((d[1], d[2]))
+                out.append({"kind": d[1], "url": d[2], "season": combo.currentData(), "offset": off,
+                            "starts": st[1].values() if st and combo.currentData() == "absolute" else {}})
         return out
 
     def on_changed(self, item, col):
         d = item.data(0, Qt.ItemDataRole.UserRole)
-        if col == 0 and d and d[0] == "pick" and item.checkState(0) == Qt.CheckState.Checked:
-            self.tree.blockSignals(True)             # one series page per site
-            parent = item.parent()
-            for j in range(parent.childCount()):
-                c = parent.child(j)
-                if c is not item and c.data(0, Qt.ItemDataRole.UserRole):
-                    c.setCheckState(0, Qt.CheckState.Unchecked)
-            self.tree.blockSignals(False)
+        if col == 0 and d and d[0] == "pick" and d[1] != "youtube":
+            if item.checkState(0) == Qt.CheckState.Checked:
+                self._page_controls(item)            # per-page seasons: its season (detected) + offset
+                self._resolve_conflicts(item)        # same season / an absolute page: one page per site
+            else:
+                self._drop_controls(item)
+            self._queue_match()                      # absolute pages: season starts by post date
         self.save.setEnabled(bool(self._picks()))
 
     def save_picks(self):
@@ -1535,13 +1923,25 @@ class FindDialog(QDialog):
             return
         try:
             from donghua import discovered
+            from donghua.seasons import detect_page_season, remembered_page_season
             offsets = discovered.parse_offsets(self.offsets.text())
             # v7.14: a remembered offset of an unticked (not searched) source is left as stored, not rewritten
             offsets = {k: v for k, v in offsets.items() if k in self._searched or k in picks}
+            pages = self._ticked_pages()
+            for kind, url in picks.items():          # a pick without a tree row: its season from the URL
+                if kind != "youtube" and not any(p["kind"] == kind for p in pages):
+                    pages.append({"kind": kind, "url": url, "season": detect_page_season("", url), "offset": None})
+            rem = self._remembered
+            if rem and not rem.get("per_page"):      # an OLD section: its other remembered pages are kept, each with
+                for p in rem.get("pages") or ():     # its own detected season (never the old default_season blindly)
+                    if p["kind"] in m.SITE_KINDS and not any(x["kind"] == p["kind"] for x in pages):
+                        pages.append({"kind": p["kind"], "url": p["url"], "offset": p.get("offset"),
+                                      "season": remembered_page_season("", p["url"], rem.get("season") or 1)})
             if self.series is not None and self._tmdb_id:
-                sec = self.engine.save_pick(self._query[0], self._season, picks, offsets, tmdb_id=self._tmdb_id)
+                sec = self.engine.save_pick(self._query[0], self._season, picks, offsets, tmdb_id=self._tmdb_id,
+                                            pages=pages)
             else:
-                sec = self.engine.save_pick(self._query[0], self._season, picks, offsets)
+                sec = self.engine.save_pick(self._query[0], self._season, picks, offsets, pages=pages)
         except Exception as exc:
             self.note.setText("Save failed: " + (str(exc) or type(exc).__name__))
             return

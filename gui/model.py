@@ -55,6 +55,8 @@ class PlanItem:
     tip: str = ""               # full probe text of a failing / locked mirror row (tooltip; `reason` is the short form)
     hidden: str = ""            # v7.19: Soft only / Hard only hid this mirror -> the episode's reason; "" = shown
     base_checkable: bool = False    # v7.19: `checkable` before the subs mode hid the row (restored when shown again)
+    ambiguous: bool = False     # ambiguous-label mirror (status non-english): tickable by hand after a confirm, never by default
+    mirror_label: str = ""      # the mirror's label on the page ("VidPlayer [MULTI SUB]"), for the confirm text
 
     @property
     def se(self) -> str:
@@ -104,7 +106,10 @@ def make_item(row_id: int, row, can_stage: bool = True) -> PlanItem:
     """planner.Row -> PlanItem. Actionable rows are checkable; only the try-order winner starts ticked, passing
     alternatives (row.alt) start unticked. Everything else is listed, unticked and uncheckable, with its reason."""
     e = row.entry
-    ok = is_actionable(row.status, can_stage)
+    # an ambiguous-label mirror is tickable only with a real stream URL, a passing 1080p probe and a target path
+    amb = (bool(getattr(row, "ambiguous", False)) and row.status == "non-english" and can_stage
+           and bool(e.mirror_url and e.has_1080 and row.target))
+    ok = is_actionable(row.status, can_stage) or amb
     alt = bool(getattr(row, "alt", False))
     reason = row.reason or ""
     if row.status == "new" and not can_stage:
@@ -117,16 +122,44 @@ def make_item(row_id: int, row, can_stage: bool = True) -> PlanItem:
         row_id=row_id, show=row.series or "", season=row.season, episode=row.episode, source=e.source,
         mirror=getattr(e, "mirror_disp", "") or e.mirror or "-", quality=quality_text(e.has_1080, e.max_height), status=row.status,
         reason=reason, post_url=source_page_url(e.source, e.post_url, e.id), checkable=ok,
-        ticked=ok and not alt and row.status != HELD,
+        ticked=ok and not alt and row.status != HELD and not amb, ambiguous=amb,
+        mirror_label=getattr(e, "mirror_label", "") or "",
         alt=alt, title=getattr(row, "ep_title", "") or "", subs=(getattr(e, "subs", "") or "") if e.has_1080 or row.status in ("new", "staged", HELD) else "",
         tip=(getattr(e, "probe_error", "") or "") if alt and row.status not in ("new", HELD) else "")
 
 
-def set_tick(items, index: int, on: bool) -> list:
+def label_word(label: str) -> str:
+    """'VidPlayer [MULTI SUB]' -> 'MULTI SUB' (the bracket text names the language), else the label itself."""
+    mt = re.search(r"\[([^\]]+)\]", label or "")
+    return (mt.group(1) if mt else label or "no language").strip()
+
+
+def ambiguous_prompt(item) -> str:
+    return (f"Subtitles on this mirror are not labeled English ({label_word(item.mirror_label)}). "
+            "They may be another language or missing. Download anyway?")
+
+
+class AmbiguousGate:
+    """Session-wide confirm for ticking an ambiguous-label mirror. `ask(item) -> bool` is injectable (the GUI shows
+    a Yes/No box; tests pass a lambda). A Yes is remembered for the rest of the session; a No is asked again."""
+
+    def __init__(self, ask=None):
+        self.ask, self.accepted = ask, False
+
+    def allow(self, item) -> bool:
+        if not self.accepted and self.ask is not None and self.ask(item):
+            self.accepted = True
+        return self.accepted
+
+
+def set_tick(items, index: int, on: bool, gate=None) -> list:
     """Tick / untick items[index]. Ticking unticks every other row of the same (series, season, episode).
+    An ambiguous-label mirror is ticked only when `gate` (AmbiguousGate) allows it; without a gate it stays unticked.
     -> indices whose tick changed ([] when the row is not checkable)."""
     it = items[index]
     if not it.checkable:
+        return []
+    if on and it.ambiguous and not it.ticked and (gate is None or not gate.allow(it)):
         return []
     changed = []
     if on and it.season is not None and it.episode is not None:
@@ -164,6 +197,8 @@ def status_text(item: PlanItem) -> str:
         return "queued"
     if item.state == CANCELLED:
         return "cancelled"
+    if item.ambiguous and item.checkable:
+        return item.reason                           # "1080p (...) - unverified subs (MULTI SUB) - tick to download anyway"
     if item.status == "new":
         if item.alt:
             return "alternative" if item.checkable else "alternative (plan only)"
@@ -239,7 +274,7 @@ def default_picks(items) -> int:
     for key, idxs in group_episodes(items):
         if key[0] == "#":
             continue
-        ok = [n for n in idxs if items[n].checkable and not is_held(items[n])]
+        ok = [n for n in idxs if items[n].checkable and not is_held(items[n]) and not items[n].ambiguous]
         if not ok or any(not items[n].alt for n in ok) or picked(items, idxs) is not None:
             continue
         it = items[ok[0]]
@@ -273,7 +308,7 @@ def download_enabled(n_ticked: int, busy: bool) -> bool:
 def footer_text(items) -> str:
     items = list(items)
     parts = [f"{len(items)} rows", f"{count_ticked(items)} ticked", f"{count_staged(items)} already staged"]
-    n_alt = sum(1 for i in items if i.alt and i.checkable)
+    n_alt = sum(1 for i in items if i.alt and i.checkable and not i.ambiguous)
     if n_alt:
         parts.append(f"{n_alt} alternative{'s' if n_alt != 1 else ''} to pick from")
     return SEP.join(parts)
@@ -391,6 +426,11 @@ def show_label(series: str, season: int) -> str:
     return f"{series} - Season {int(season)}"
 
 
+def source_label(src) -> str:
+    """Recent list / selection label: 'Jade Dynasty - Season 3'; a per-page show (every season) is its name."""
+    return src.series if getattr(src, "per_page", False) else show_label(src.series, src.season)
+
+
 def recent_entries(cfg_sources, remembered_names) -> list:
     """The Recent list: every [source:*] section (settings.ini presets + remembered Find show picks), one entry
     per section: {section, label, kinds, remembered (forgettable)}. Listing is NOT scanning."""
@@ -400,7 +440,7 @@ def recent_entries(cfg_sources, remembered_names) -> list:
             continue
         seen.add(s.name)
         own = [x for x in cfg_sources if x.name == s.name]
-        out.append({"section": s.name, "label": show_label(s.series, s.season),
+        out.append({"section": s.name, "label": source_label(s),
                     "kinds": tuple(k for k in SOURCES if k in {x.kind for x in own}),
                     "remembered": f"source:{s.name}" in set(remembered_names)})
     return sorted(out, key=lambda e: e["label"].lower())
@@ -435,6 +475,41 @@ def group_episodes(items) -> list:
     return sorted(groups.items(), key=order)
 
 
+def season_header(season, info, new: int, sonarr: bool = True) -> str:
+    """Per-page show: 'Season 2  0 of 36 in Sonarr - 12 new' (info = (with file, episodes) from Sonarr, None
+    without Sonarr: 'Season 2 - 12 new'); season 0 = 'Specials'; None = the posts without S/E.
+    sonarr=False: info = (downloaded, episodes | None) from the app's own history: 'Season 2  5 of 36 downloaded -
+    12 new' / 'Season 2  5 downloaded - 12 new' (never 'in Sonarr')."""
+    if season is None:
+        return "Other posts (no episode number)"
+    name = "Specials" if season == 0 else f"Season {season}"
+    if not sonarr:
+        have, total = info or (0, None)
+        return f"{name}  {have} of {total} downloaded - {new} new" if total else f"{name}  {have} downloaded - {new} new"
+    return f"{name}  {info[0]} of {info[1]} in Sonarr - {new} new" if info else f"{name} - {new} new"
+
+
+def season_sections(items, seasons, downloaded=None) -> list:
+    """Per-page show: the episode groups under one header per season -> [(season, header, owned, [(key, idxs)])],
+    seasons in order (posts without S/E last). seasons: {season: (with file, episodes)} from Sonarr. owned = every
+    Sonarr episode of the season has a file and the scan found nothing new (the tree collapses and greys it).
+    downloaded (Sonarr absent): {season: (downloaded or staged, episodes | None)} from the app's history - the
+    headers count downloads instead, and a season is owned when every known episode is downloaded."""
+    if downloaded is not None:
+        seasons = downloaded
+    by: dict = {}
+    for key, idxs in group_episodes(items):
+        by.setdefault(items[idxs[0]].season if items[idxs[0]].episode is not None else None, []).append((key, idxs))
+    out = []
+    for s in sorted(by, key=lambda x: (x is None, x or 0)):
+        eps = by[s]
+        new = sum(1 for _, idxs in eps if any(items[n].status == "new" for n in idxs))
+        info = (seasons or {}).get(s) if s is not None else None
+        owned = bool(info) and bool(info[1]) and info[1] > 0 and info[0] >= info[1] and not new
+        out.append((s, season_header(s, info, new, sonarr=downloaded is None), owned, eps))
+    return out
+
+
 def source_groups(items, idxs) -> list:
     """-> [(source, [index, ...])] of one episode, sources in first-seen (try) order."""
     out: dict = {}
@@ -444,7 +519,7 @@ def source_groups(items, idxs) -> list:
 
 
 def usable_text(items, idxs) -> str:
-    return f"{sum(1 for n in idxs if items[n].checkable)} of {len(idxs)} usable"
+    return f"{sum(1 for n in idxs if items[n].checkable and not items[n].ambiguous)} of {len(idxs)} usable"
 
 
 def picked(items, idxs):
@@ -458,9 +533,9 @@ def default_pick(items, idxs, held=False, mode="any"):
     held row is the fallback when nothing else is usable.
     v7.19 prefer-soft / prefer-hard: when the usable rows hold BOTH kinds, the same rule runs on the preferred
     kind only (soft = soft-en; hardsub-unverified / unknown = hard). 'any' (default) is the v7.18 rule."""
-    ok = [n for n in idxs if items[n].checkable and not is_held(items[n])]
+    ok = [n for n in idxs if items[n].checkable and not is_held(items[n]) and not items[n].ambiguous]
     if not ok:
-        return next((n for n in idxs if held and items[n].checkable), None)
+        return next((n for n in idxs if held and items[n].checkable and not items[n].ambiguous), None)
     if subspref.is_prefer(mode):
         want = [n for n in ok if subspref.prefers(mode, items[n].subs)]
         if want and len(want) < len(ok):
@@ -491,7 +566,8 @@ def clear_episode(items, idxs) -> list:
 
 
 def _best_of(items, idxs, source):
-    return next((n for n in idxs if items[n].source == source and items[n].checkable and not is_held(items[n])), None)
+    return next((n for n in idxs if items[n].source == source and items[n].checkable and not is_held(items[n])
+                 and not items[n].ambiguous), None)
 
 
 def select_all_new(items, mode="any") -> int:

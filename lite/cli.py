@@ -21,7 +21,7 @@ if not getattr(sys, "frozen", False):      # run as a script from source: the pr
     if _ROOT not in sys.path:
         sys.path.insert(0, _ROOT)
 
-from donghua import planner, runcore, settings as settings_mod, subspref  # noqa: E402
+from donghua import planner, runcore, seasons, settings as settings_mod, subspref  # noqa: E402
 from donghua.history import History  # noqa: E402
 from donghua.runcore import (apply_claims, duration_note, fmt_dur, jdump, jload, make_checks, mirror_stats,  # noqa: E402
                              or_checks, origin, owned_check, print_plan, probe_ids, select_sources, site_entries,
@@ -85,6 +85,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--add-source", action="append", default=[], metavar="KIND=URL[@EPISODE_OFFSET]",
                     help="in memory only (settings.ini is not written): add a site series page to the ONE "
                          "section named with --source, tried after its configured sources")
+    ap.add_argument("--allow-ambiguous-subs", action="store_true",
+                    help="for this run only: also use mirrors whose label does not say English (MULTI SUB, All Sub); "
+                         "same as accept_ambiguous_sub_label = true in settings.ini [subtitles]. Their subtitles may "
+                         "be another language or missing.")
     ap.add_argument("--update-tools", action="store_true",
                     help="download or update yt-dlp, ffmpeg, ffprobe and deno, then exit (works without a config)")
     return ap
@@ -137,6 +141,8 @@ def main(argv=None) -> int:
 
     cfg = settings_mod.load(settings_file)
     cfg.vpn, cfg.flaresolverr = "none", "off"
+    if opts.allow_ambiguous_subs:
+        cfg.accept_ambiguous_sub_label = True
     subs_mode = opts.subs or cfg.subs_preference
     bad = unknown_sources(cfg.sources, opts.source)
     if not bad and opts.add_source:
@@ -179,7 +185,7 @@ def main(argv=None) -> int:
     elif cfg.sonarr_url:
         say("NOTE: SONARR_URL is set but there is no SONARR_API_KEY in .env - Sonarr is not used.")
     sources = select_sources(cfg.sources, opts.source)
-    sdata, owned_by, said = {}, {}, []
+    sdata, owned_by, said, rows_by = {}, {}, [], {}
     for src in sources:
         sdata[src.name], owned_by[src.name] = None, set()
         if sonarr:
@@ -191,7 +197,9 @@ def main(argv=None) -> int:
             except SonarrError as exc:
                 say(f"WARNING: Sonarr unavailable for '{src.series}': {exc}")
                 continue
-            owned_by[src.name] = sonarr_owned(sonarr, ser["id"], lambda m: said or (said.append(m), say(m)))
+            rows_by[src.name] = []                     # per-page seasons: the same rows map absolute numbers
+            owned_by[src.name] = sonarr_owned(sonarr, ser["id"], lambda m: said or (said.append(m), say(m)),
+                                              rows_out=rows_by[src.name])
     plan_only = opts.dry_run
 
     hist = History(os.path.join(runcore.CACHE, "history.json"))
@@ -213,6 +221,7 @@ def main(argv=None) -> int:
     mstats = {}
     claimed = {}
     notes = []
+    pages = []      # per-page seasons: (source, mapper, entries) for the post-date offset suggestion
     all_jobs = []
     rc = 0
 
@@ -226,11 +235,13 @@ def main(argv=None) -> int:
         done, skip = make_checks(hist, staging, claimed)
         owned = owned_check(owned_by.get(src.name) or set(), series_title)
         skip = or_checks(skip, owned)
+        mapper = runcore.source_mapper(src, rows_by.get(src.name), runcore.CACHE, say,   # per-page seasons (else None)
+                                       refs=runcore.has_season_pages(sources, src))
 
         if src.kind in settings_mod.SITE_KINDS:
             say(f"\n[1] Source '{src.name}' ({src.kind}): reading the series page ...")
             entries = site_entries(env, src.kind, src, cfg, series_title, skip, only, wanted=eps, notes=notes,
-                                   cache=pcache, fresh=opts.fresh)
+                                   cache=pcache, fresh=opts.fresh, mapper=mapper)
             if entries is None:
                 stats["errors"] += 1
                 continue
@@ -265,11 +276,13 @@ def main(argv=None) -> int:
                                   done_check=done, allow_fallback=cfg.allow_fallback,
                                   target_season=target_season(src), ignored=(ignored := []),
                                   owned_check=owned, site_max_min=site_max_minutes(cfg),
-                                  titles=titles or None, untitled=True)
-        note = planner.out_of_season_note(src.kind, len(ignored), target_season(src))
+                                  titles=titles or None, untitled=True, mapper=mapper)
+        note, warn = runcore.plan_note(src, mapper, entries, rows, ignored, eps is not None)
         if note:
-            say("    " + note)
-            notes.append(note)
+            say("    " + ("WARNING: " if warn else "") + note)
+            notes.append(("WARNING: " if warn else "") + note)
+        if mapper is not None:
+            pages.append((src, mapper, entries))
         subs_skip(rows, subs_mode, stats, per_source[src.kind])
         apply_claims(rows, series_title, src.kind, claimed)
         print_plan(rows, f"{src.name} [{src.kind}]")
@@ -298,6 +311,14 @@ def main(argv=None) -> int:
                 all_jobs.append((r, src, series_title))
                 claimed.setdefault((series_title.casefold(), r.season, r.episode), src.kind)
 
+    for src, hint in runcore.offset_hints(pages):          # per-page seasons: suggested, never applied
+        line = seasons.suggestion_note(src.kind, hint)
+        say("    " + line)
+        notes.append(line)
+    for _src, _res, lines in runcore.season_start_hints(pages):     # season starts by post date: notes only
+        for line in lines:
+            say("    " + line)
+            notes.append(line)
     n = len(all_jobs)
     say(f"\nPlan summary: {n} new episode(s) to download.")
     if plan_only or n == 0:

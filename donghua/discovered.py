@@ -48,13 +48,15 @@ def parse_offsets(text: str) -> dict:
 
 
 def save_pick(path: str, title: str, season: int, picks: dict, offsets: dict | None = None,
-              tmdb_id: int | None = None) -> str:
+              tmdb_id: int | None = None, pages: list | None = None) -> str:
     """picks: {"animexin": series_url, "animekhor": series_url, "lmanime": ..., "animekill": ..., "donghuastream": ...,
     "youtube": True}.
     offsets: optional {kind: episode_offset} for picked sources -> `<kind>_episode_offset` (same key settings.ini
     takes). tmdb_id (v7.7): saved as `tmdb_id` (title is then the TMDB series name). Writes `source =` in the default
     try order, YouTube always last. Writes/updates one section,
-    keeps every other section of the file. -> section name. Raises ValueError on an empty or invalid pick."""
+    keeps every other section of the file. -> section name. Raises ValueError on an empty or invalid pick.
+    pages (per-page seasons, Find show): [{"kind", "url", "season": int | "absolute", "offset": int | None}] ->
+    the per-page form, see save_pages; `season` is then not used."""
     title = " ".join((title or "").split())
     if not title:
         raise ValueError("empty show title")
@@ -65,6 +67,8 @@ def save_pick(path: str, title: str, season: int, picks: dict, offsets: dict | N
             raise ValueError(f"episode offset for {kind}, but {kind} is not picked")
         if not isinstance(off, int) or isinstance(off, bool):
             raise ValueError(f"{kind} episode offset must be an integer, got {off!r}")
+    if pages is not None:
+        return save_pages(path, title, picks, pages, offsets, tmdb_id)
     cp = configparser.ConfigParser(interpolation=None)
     if os.path.isfile(path):
         with open(path, encoding="utf-8") as f:
@@ -92,12 +96,118 @@ def save_pick(path: str, title: str, season: int, picks: dict, offsets: dict | N
     have = [k for k in SITE_HOSTS if f"{k}_url" in c] + (["youtube"] if "youtube_search" in c else [])
     if have:
         c["source"] = ", ".join(have)
+    _write(path, cp)
+    return sec
+
+
+def _write(path: str, cp) -> None:
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(HEADER)
         cp.write(f)
     os.replace(tmp, path)
+
+
+# ---- per-page seasons: one section per show, every season its ticked pages reach --------------------------------
+def _page_keys(kind: str, page: int) -> tuple:
+    sfx = "" if page == 1 else f"_{page}"
+    return f"{kind}_url{sfx}", f"{kind}_season{sfx}", f"{kind}_episode_offset{sfx}"
+
+
+def _starts_key(kind: str, page: int) -> str:
+    return f"{kind}_season_starts" + ("" if page == 1 else f"_{page}")
+
+
+def is_per_page(c) -> bool:
+    from .settings import is_per_page as _is
+    return _is(c)
+
+
+def save_pages(path: str, title: str, picks: dict, pages: list, offsets: dict | None = None,
+               tmdb_id: int | None = None) -> str:
+    """The per-page form of a Find show pick (see save_pick). One section per show: the show's remembered section
+    (per-page, or the ONE old `-sN` section of this show, which is then rewritten in the per-page form = migration),
+    else a new `source:<slug>` section. Per ticked page: `<site>_url`, `<site>_season` (N / 0 / absolute),
+    `<site>_episode_offset`, an absolute page's "starts" {season: episode} as `<site>_season_starts` (seasons.check_starts:
+    invalid -> ValueError); a 2nd/3rd page of a site uses the `_2` / `_3` keys. A page without its own offset takes
+    `offsets[kind]`. A remembered site that was not searched now keeps its URL and offset (an old section's page
+    gets its old default_season). No default_season is written. -> section name."""
+    from . import seasons
+    from .settings import parse_offset
+    by_kind: dict = {}
+    for p in pages:
+        kind, url = p.get("kind"), p.get("url")
+        if kind not in SITE_HOSTS:
+            raise ValueError(f"unknown site {kind!r}")
+        if not valid_site_url(kind, url):
+            raise ValueError(f"{kind}: not a {SITE_HOSTS[kind]} URL: {url!r}")
+        sea = seasons.parse_page_season(p.get("season"))
+        off = p.get("offset")
+        if off is not None and (not isinstance(off, int) or isinstance(off, bool)):
+            raise ValueError(f"{kind} episode offset must be an integer, got {off!r}")
+        try:
+            starts = seasons.check_starts(p.get("starts")) if sea == seasons.ABSOLUTE else {}
+        except ValueError as exc:
+            raise ValueError(f"{kind} season starts: {exc}") from None
+        by_kind.setdefault(kind, []).append((url, sea, off, starts))
+    for kind in picks:
+        if kind != "youtube" and kind not in SITE_HOSTS:
+            raise ValueError(f"unknown source {kind!r}")
+    cp = _read(path)
+    sec = _show_section(cp, tmdb_id, title) or "source:" + (name_key(title).replace(" ", "-") or "show")
+    if not cp.has_section(sec):
+        cp.add_section(sec)
+    c = cp[sec]
+    if not is_per_page(c):                     # migration of an old section: its other sites keep their season
+        try:
+            old = int(c.get("default_season", "1") or 1)
+        except ValueError:
+            old = 1
+        for kind in SITE_HOSTS:
+            if kind in by_kind or not (c.get(f"{kind}_url") or (kind == "animekhor" and c.get("series_url"))):
+                continue
+            try:
+                s_off = parse_offset(c.get(f"{kind}_season_offset"), parse_offset(c.get("season_offset"), 0, ""), "")
+            except ValueError:
+                s_off = 0
+            c[f"{kind}_url"] = c.get(f"{kind}_url") or c.get("series_url")
+            c[f"{kind}_season"] = str(max(0, old + s_off))
+        for k in [k for k in c if k in ("default_season", "season_offset", "series_url") or k.endswith("_season_offset")]:
+            del c[k]
+    c["series"] = title
+    for kind, plist in by_kind.items():
+        for k in [k for k in c if k.startswith(kind + "_") and k != f"{kind}_request_budget"]:
+            del c[k]
+        for n, (url, sea, off, starts) in enumerate(plist, 1):
+            k_url, k_sea, k_off = _page_keys(kind, n)
+            c[k_url], c[k_sea] = url, str(sea)
+            if off is None and n == 1:
+                off = (offsets or {}).get(kind)
+            if off is not None:
+                c[k_off] = str(off)
+            if starts:                         # absolute page: confirmed / typed season starts
+                c[_starts_key(kind, n)] = seasons.format_season_starts(starts)
+    if "youtube" in picks:
+        c["youtube_search"] = title
+    if tmdb_id:
+        c["tmdb_id"] = str(int(tmdb_id))
+    have = [k for k in SITE_HOSTS if f"{k}_url" in c] + (["youtube"] if "youtube_search" in c else [])
+    if have:
+        c["source"] = ", ".join(have)
+    _write(path, cp)
     return sec
+
+
+def _show_section(cp, tmdb_id, title) -> str:
+    """The remembered section of a show for a per-page save: its per-page section, else its ONE old section,
+    else '' (two old seasons of a show are never merged)."""
+    names = [s for s in cp.sections() if s.startswith("source:")]
+    hits = [s for s in names if tmdb_id and cp[s].get("tmdb_id", "").strip() == str(int(tmdb_id))] \
+        or [s for s in names if title and name_key(cp[s].get("series", "")) == name_key(title)]
+    new = [s for s in hits if is_per_page(cp[s])]
+    if new:
+        return new[0]
+    return hits[0] if len(hits) == 1 else ""
 
 
 def youtube_candidates(flat, title: str, season: int | None = None, min_min=8, max_min=35) -> list:
@@ -144,6 +254,9 @@ def find_section(path: str, tmdb_id: int | None, season: int | None, title: str 
         by_name = [sec for sec in cp.sections() if sec.startswith("source:") and title
                    and name_key(cp[sec].get("series", "")) == name_key(title)]
         hits = by_id or by_name
+        new = [sec for sec in hits if is_per_page(cp[sec])]     # per-page seasons: the one section of the show
+        if new:
+            return new[0]
         return hits[0] if len(hits) == 1 else ""      # two seasons of one show are ambiguous: remember nothing
     if tmdb_id:
         for sec in cp.sections():
@@ -157,7 +270,11 @@ def find_section(path: str, tmdb_id: int | None, season: int | None, title: str 
 
 def remembered(path: str, tmdb_id: int | None, season: int | None = None, title: str = "") -> dict:
     """Remembered pick of a show (+season when given) -> {"section", "season", "urls": {kind: url},
-    "offsets": {kind: int}} ({} if none). "season" is the section's default_season (1 when unreadable)."""
+    "offsets": {kind: int}, "per_page": bool, "pages": [{"kind", "url", "season", "offset", "page", "starts"}]}
+    ({} if none; "starts" = an absolute page's saved `<site>_season_starts`, {} otherwise).
+    "season" is the section's default_season (1 when unreadable; 1 for a per-page section). "pages" lists every
+    remembered page (per-page form: its saved season; old form: season None = detect it from the page)."""
+    from .seasons import parse_page_season, parse_season_starts
     sec = find_section(path, tmdb_id, season, title)
     if not sec:
         return {}
@@ -174,7 +291,26 @@ def remembered(path: str, tmdb_id: int | None, season: int | None = None, title:
         sea = int(c.get("default_season", "1"))
     except ValueError:
         sea = 1
-    return {"section": sec, "season": sea, "urls": urls, "offsets": offsets}
+    per_page = is_per_page(c)
+    pages = []
+    for k in SITE_HOSTS:
+        n = 1
+        while c.get(_page_keys(k, n)[0]):
+            k_url, k_sea, k_off = _page_keys(k, n)
+            try:
+                ps = parse_page_season(c[k_sea]) if per_page and c.get(k_sea, "").strip() else None
+            except ValueError:
+                ps = None
+            try:
+                off = int(c[k_off]) if c.get(k_off, "").strip() else None
+            except ValueError:
+                off = None
+            starts = parse_season_starts(c.get(_starts_key(k, n))) if per_page and ps == "absolute" else {}
+            pages.append({"kind": k, "url": c[k_url], "season": ps, "offset": off, "page": n, "starts": starts})
+            n += 1
+            if not per_page:
+                break
+    return {"section": sec, "season": sea, "urls": urls, "offsets": offsets, "per_page": per_page, "pages": pages}
 
 
 def forget(path: str, section: str) -> bool:
@@ -183,9 +319,5 @@ def forget(path: str, section: str) -> bool:
     if not section.startswith("source:") or not cp.has_section(section):
         return False
     cp.remove_section(section)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(HEADER)
-        cp.write(f)
-    os.replace(tmp, path)
+    _write(path, cp)
     return True

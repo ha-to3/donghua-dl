@@ -75,6 +75,13 @@ class EngineCore:
         self.env: dict | None = None
         self.jobs: dict = {}               # row_id -> (planner Row, Source, series_title)
         self.scan_notes: list = []         # last scan: per-source summary lines (shown in the status line)
+        self.scan_seasons = None           # last scan of a per-page show: {season: (with file, episodes)}; else None
+        self.scan_warnings: list = []      # last scan of a per-page show: pages that gave zero rows
+        self.offset_hints: dict = {}       # per-page shows: {(kind, page url): (offset, agreeing, paired)} (Find show)
+        self.scan_downloaded = None        # per-page show without Sonarr: {season: (downloaded, episodes | None)}
+        self.start_hints: dict = {}        # absolute pages: {(kind, page url): {season: seasons.SeasonStart}} (Find show)
+        self._mappers: dict = {}
+        self._pages: list = []
         self.hist = None
         self.log = lambda msg: None
         self.on_vpn = lambda provider, connected, leak_ok: None
@@ -176,11 +183,11 @@ class EngineCore:
         if not src:
             raise EngineError(f"unknown show section '{section}'")
         self.selection = section
-        return model.show_label(src[0].series, src[0].season)
+        return model.source_label(src[0])
 
     def selection_label(self) -> str:
         src = model.section_sources(self.cfg.sources, self.selection)
-        return model.show_label(src[0].series, src[0].season) if src else ""
+        return model.source_label(src[0]) if src else ""
 
     def forget(self, section: str) -> bool:
         """Drop a remembered pick from shows_discovered.ini (never touches settings.ini); a forgotten selection
@@ -380,6 +387,10 @@ class EngineCore:
         from donghua.sonarr import Sonarr, SonarrError
         r, cfg = self.run, self.cfg
         self.scan_notes = []      # this scan's per-source summary lines (out-of-season posts, budget cut-offs)
+        self.scan_seasons = None  # per-page show: {season: (with file, episodes)} from Sonarr ({} without); else None
+        self.scan_warnings = []   # per-page show: pages that gave zero rows (status line + a greyed tree row)
+        self.scan_downloaded = None   # per-page show without Sonarr: {season: (downloaded, episodes | None)}
+        self._pages = []          # per-page show: (source, mapper, entries) for the offset suggestion
         self.load_config()
         cfg = self.cfg
         selection = selection or self.selection
@@ -404,7 +415,7 @@ class EngineCore:
         self.lane_starts = []
         self._progress(call="begin", args=([(x.name, x.kind) for x in sources],
                                                   max(r.source_budget(cfg, x.kind) for x in sources), workers > 1))
-        sdata, owned_by, said = {}, {}, []
+        sdata, owned_by, said, rows_by = {}, {}, [], {}
 
         def once(msg):                       # Sonarr episode files unavailable: ONE line per scan
             if not said:
@@ -420,7 +431,9 @@ class EngineCore:
                     self.log(f"WARNING: Sonarr unavailable for '{src.series}': {exc}")
                     continue
                 # v7.16 skip-owned: Sonarr GET /api/v3/episode (hasFile); down -> one line, staged-only skip
-                owned_by[src.name] = r.sonarr_owned(sonarr, ser["id"], once)
+                rows_by[src.name] = []       # per-page seasons: the same rows map absolute numbers (no extra GET)
+                owned_by[src.name] = r.sonarr_owned(sonarr, ser["id"], once, rows_out=rows_by[src.name])
+        self._mappers = self._page_mappers(sources, rows_by)
         can_stage = self.lite or all(v is not None for v in sdata.values())    # lite: titles are optional
         self.hist = History(os.path.join(r.CACHE, "history.json"))
         cache = ProbeCache(os.path.join(r.CACHE, "probe_cache.json"), getattr(cfg, "probe_cache_days", 7.0), self.log)
@@ -456,6 +469,7 @@ class EngineCore:
                     raise ScanCancelled("Scan cancelled")
                 for src, lane in zip(sources, lanes):  # plan in TRY ORDER, whatever finished first
                     merge(src, lane)
+            self._per_page_summary(sources, rows_by, items)
         except ScanCancelled:
             self._kill_running()
             self._progress(call="cancelled")
@@ -471,6 +485,68 @@ class EngineCore:
         if cache.hits:
             self.log(f"Probe cache: {cache.hits} mirror(s) reused, {cache.stored} probed and stored.")
         return ScanResult(items, can_stage, stats)
+
+    # ---- per-page seasons: one show, every season its ticked pages reach ----
+    def _mapper_kw(self, src) -> dict:
+        """{"mapper": PageMap} for a per-page site source, {} otherwise (the old call stays exactly as it was)."""
+        pm = getattr(self, "_mappers", {}).get(id(src))
+        return {"mapper": pm} if pm is not None else {}
+
+    def _page_mappers(self, sources, rows_by) -> dict:
+        """{id(source): seasons.PageMap} for the per-page site sources. Sonarr's episode rows (fetched for
+        sonarr_owned) map absolute numbers; without them an absolute page falls back to TMDB's season counts (the
+        series Find show cached, else fetched DIRECT like Find show does when a TMDB key is set)."""
+        from donghua import runcore
+        out, tmdb_ser = {}, {}
+        for src in sources:
+            if not getattr(src, "per_page", False) or src.kind not in model.SITE_KINDS:
+                continue
+            rows = rows_by.get(src.name)
+            fallback = None
+            if not rows and src.page_season == "absolute" and src.tmdb_id:
+                if src.tmdb_id not in tmdb_ser:
+                    tmdb_ser[src.tmdb_id] = runcore.tmdb_cached_series(self.run.CACHE, src.tmdb_id)
+                    if tmdb_ser[src.tmdb_id] is None and self.tmdb_available():
+                        try:
+                            tmdb_ser[src.tmdb_id] = self.tmdb_show(src.tmdb_id)
+                        except EngineError as exc:
+                            self.log(f"{src.kind}: TMDB season counts unavailable: {exc}")
+                fallback = tmdb_ser[src.tmdb_id]
+            out[id(src)] = runcore.page_mapper(src, rows, fallback, self.log,
+                                               refs=runcore.has_season_pages(sources, src))
+        return out
+
+    def _per_page_summary(self, sources, rows_by, items=()) -> None:
+        """After a per-page show's plan: the tree's season header data (scan_seasons from Sonarr; without Sonarr
+        scan_downloaded from the app's own history), the post-date offset suggestions and the season-start date
+        matches (logged, kept in offset_hints / start_hints for Find show; never applied)."""
+        from donghua import runcore, seasons
+        if not any(getattr(s, "per_page", False) for s in sources):
+            return
+        rows = next((v for v in rows_by.values() if v), [])
+        self.scan_seasons = seasons.season_counts(rows)
+        if not rows:                                   # Sonarr absent / unreachable: history decides "downloaded"
+            src = next(s for s in sources if getattr(s, "per_page", False))
+            staged = {(it.season, it.episode) for it in items if it.status == "staged" and it.episode is not None}
+            self.scan_downloaded = runcore.downloaded_seasons(
+                self.hist, src.series, staged, runcore.tmdb_cached_series(self.run.CACHE, src.tmdb_id))
+        hints = getattr(self, "offset_hints", None)
+        if hints is None:
+            hints = self.offset_hints = {}
+        for src, hint in runcore.offset_hints(self._pages):
+            line = seasons.suggestion_note(src.kind, hint)
+            self.log(line)
+            self.scan_notes.append(line)
+            hints[(src.kind, src.playlist_url)] = hint
+        starts = getattr(self, "start_hints", None)
+        if starts is None:
+            starts = self.start_hints = {}
+        for src, res, notes in runcore.season_start_hints(self._pages):
+            if res:
+                starts[(src.kind, src.playlist_url)] = res
+            for line in notes:
+                self.log(line)
+                self.scan_notes.append(line)
 
     def _lane(self, src, sdata, owned_by, claimed, cache, fresh, serial) -> dict | None:
         """Fetch + probe of ONE source (its own thread when parallel). Holds the site's lock for the whole lane.
@@ -505,7 +581,7 @@ class EngineCore:
                     self.log(f"Source '{src.name}' ({src.kind}): reading the series page{self.via} ...")
                     entries = r.site_entries(self.env, src.kind, src, cfg, series_title, pre, set(), all_mirrors=True,
                                              wanted=eps, later=later, notes=notes, cache=cache, fresh=fresh,
-                                             probe_runner=self._probe_by_host)
+                                             probe_runner=self._probe_by_host, **self._mapper_kw(src))
                     if entries is None:
                         self._progress(call="source_failed", args=(src.name,))
                         return {"failed": True, "notes": notes}
@@ -534,7 +610,7 @@ class EngineCore:
 
     def _merge_source(self, src, lane, sdata, claimed, items, stats, can_stage, seen_owned) -> None:
         """Plan ONE source's lane result into the tree items (main scan thread, sources in try order)."""
-        from donghua import planner
+        from donghua import planner, runcore
         r, cfg = self.run, self.cfg
         if lane is None:
             return
@@ -563,11 +639,17 @@ class EngineCore:
                                   done_check=lane["done"], allow_fallback=cfg.allow_fallback, alternatives=True,
                                   target_season=r.target_season(src), ignored=(ignored := []),
                                   owned_check=lane["owned"], site_max_min=r.site_max_minutes(cfg),
-                                  **({"titles": tmdb_names or None, "untitled": True} if self.lite else {}))
-        note = planner.out_of_season_note(src.kind, len(ignored), r.target_season(src))
+                                  **({"titles": tmdb_names or None, "untitled": True} if self.lite else {}),
+                                  **self._mapper_kw(src))
+        mapper = self._mapper_kw(src).get("mapper")
+        note, warn = runcore.plan_note(src, mapper, entries, rows, ignored, eps is not None)
         if note:
-            self.log(note)
-            self.scan_notes.append(note)
+            self.log(("WARNING: " if warn else "") + note)
+            self.scan_notes.append(("WARNING: " if warn else "") + note)
+            if warn:
+                self.scan_warnings.append(note)
+        if mapper is not None:
+            self._pages.append((src, mapper, entries))
         planner.mark_alternatives(rows, series_title, src.kind, claimed)
         for row in rows:                     # v7.18: a held (too long / too short) post is listed, and logged once
             if row.status == planner.HELD and not row.alt:
@@ -676,6 +758,65 @@ class EngineCore:
                     break
         return out
 
+    def match_season_starts(self, absolute: list, refs: list) -> dict:
+        """Find show: where each season starts on the ticked ABSOLUTE pages, by post date (no Sonarr / TMDB needed).
+        absolute: [{kind, url, offset}]; refs: [{kind, url, season, offset, ticked}] - the show's season-named pages,
+        ticked or only found. Only episode LIST pages are read (worker `series`, one list page: the same polite
+        fetcher, VPN path and html cache as a scan's series page; never an episode page), at most one per season per
+        site (runcore.list_fetch_plan), each counted against the site's request budget (source_budget). A list page
+        fetched before (cached series JSON in the work dir, younger than probe_cache_days) is reused, free.
+        -> {"results": {(kind, url): {season: SeasonStart}}, "texts": {(kind, url): [line]}, "fetched": [(kind, url)],
+        "skipped": [(kind, url, why)]}. Suggestions only: nothing is saved or applied here."""
+        from donghua import runcore, seasons
+        self.load_config()
+        r, cfg = self.run, self.cfg
+        max_age = float(getattr(cfg, "probe_cache_days", 7.0) or 0) * 86400
+        spent, fetched, skipped, lists, up = {}, [], [], {}, False
+        for p in runcore.list_fetch_plan(absolute, refs):
+            kind, url = p["kind"], p["url"]
+            path = os.path.join(r.WORK, runcore.list_cache_name(kind, url))
+            if os.path.isfile(path) and time.time() - os.path.getmtime(path) < max_age:
+                lists[(kind, url)] = r.jload(os.path.basename(path))
+                continue
+            budget = r.source_budget(cfg, kind)
+            if spent.get(kind, 0) + 1 > budget:
+                skipped.append((kind, url, f"request budget ({budget})"))
+                continue
+            if not up:
+                self._prepare_env()
+                self.bring_up_vpn()
+                up = True
+            self.log(f"Find show: {kind} episode list {url}{self.via} ...")
+            # the scan's own series-page path (site_entries calls the same module-level worker hook)
+            rc = r.worker(self.env, "series", kind, url, "/work/" + os.path.basename(path), "1", str(cfg.request_delay))
+            ser = r.jload(os.path.basename(path)) if rc == 0 and os.path.isfile(path) else None
+            spent[kind] = spent.get(kind, 0) + max(1, int((ser or {}).get("requests", 1) or 1))
+            if not ser or ser.get("blocked"):
+                if os.path.isfile(path):
+                    os.remove(path)                  # a failed / blocked read is never reused
+                skipped.append((kind, url, (ser or {}).get("blocked") or "list page read failed"))
+                continue
+            fetched.append((kind, url))
+            lists[(kind, url)] = ser
+        ref_pages = []
+        for p in refs:
+            ser = lists.get((p["kind"], p["url"]))
+            if ser is not None:
+                posts = runcore.entry_posts(runcore.list_entries(ser, p["kind"]), offset=int(p.get("offset") or 0))
+                ref_pages.append((seasons.ref_label(p["kind"], p["season"]), p["season"], posts))
+        results, texts = {}, {}
+        for p in absolute:
+            ser = lists.get((p["kind"], p["url"]))
+            if ser is None:
+                continue
+            posts = runcore.entry_posts(runcore.list_entries(ser, p["kind"]), offset=int(p.get("offset") or 0))
+            res = seasons.match_season_starts(posts, ref_pages)
+            results[(p["kind"], p["url"])] = res
+            texts[(p["kind"], p["url"])] = [seasons.start_text(p["kind"], x) for _s, x in sorted(res.items())]
+            for line in texts[(p["kind"], p["url"])]:
+                self.log("Find show: " + line)
+        return {"results": results, "texts": texts, "fetched": fetched, "skipped": skipped}
+
     def _find_kind(self, kind: str, title: str):
         """One source, one name -> [candidates] | [] (nothing) | "error text"."""
         from donghua import discovered
@@ -716,11 +857,12 @@ class EngineCore:
         return "unknown source"
 
     def save_pick(self, title: str, season: int, picks: dict, offsets: dict | None = None,
-                  tmdb_id: int | None = None) -> str:
+                  tmdb_id: int | None = None, pages: list | None = None) -> str:
         """Persist the user's pick (+ optional per-source episode offsets, TMDB id) to shows_discovered.ini
-        (settings.ini is never written) and reload."""
+        (settings.ini is never written) and reload. pages (Find show, per-page seasons): [{kind, url, season,
+        offset}] -> the per-page form (one section per show, see discovered.save_pick)."""
         from donghua import discovered
-        sec = discovered.save_pick(self.discovered_path, title, season, picks, offsets, tmdb_id)
+        sec = discovered.save_pick(self.discovered_path, title, season, picks, offsets, tmdb_id, pages=pages)
         self.load_config()
         return sec
 
@@ -779,6 +921,8 @@ class EngineCore:
         mode = getattr(cfg, "subs_preference", "any")
         job.update(self.run.subs_job_fields(mode, cfg.subtitles))       # v7.19 (any: job unchanged)
         if e.source in model.SITE_KINDS:
+            if row.ambiguous and not e.mirror_url:          # never hand the worker an empty URL
+                return model.ERROR, "ambiguous-subs mirror has no stream URL (not probed)"
             job["url"] = e.mirror_url
             if e.mirror == "ok.ru":               # a Referer breaks dailymotion; ok.ru is fine with it
                 job["referer"] = r.origin(e.post_url) or None
@@ -816,7 +960,11 @@ class EngineCore:
         x = subspref.enforce(res.get(e.id), mode, self.staging)      # v7.19: Soft only -> no soft-en = deleted
         if x and x["ok"]:
             self.hist.record(series_title, row.season, row.episode, e.id, x["path"], time.strftime("%Y-%m-%d %H:%M:%S"),
-                             source=e.source, mirror=e.mirror, subs=x.get("subs", ""), mirror_label=e.mirror_label)
+                             source=e.source, mirror=e.mirror, subs=x.get("subs", ""), mirror_label=e.mirror_label,
+                             ambiguous_override=row.ambiguous)
+            if row.ambiguous:
+                self.log(f"{model.se_text(row.season, row.episode)}: ambiguous-subs override ({e.mirror_label or e.mirror}) "
+                         "- subtitles on this mirror are not labeled English")
             with self._dl_lock:
                 self._dl_staged.update(keys)
             return model.STAGED, f"{x.get('size', '')} subs={x.get('subs', '')}".strip()
